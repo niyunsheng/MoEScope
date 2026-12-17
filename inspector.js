@@ -1,0 +1,193 @@
+const MoeInspector = (() => {
+  'use strict';
+  const $=id=>document.getElementById(id);
+  const panel=$('code-panel');
+  let example, diagram, config, tables, active, focus;
+  let view='stage', dismissed=false;
+
+  function show(open) {
+    panel.hidden=!open;
+    $('toggle-code').setAttribute('aria-expanded',open);
+    if (open) render();
+  }
+
+  // Only color Python tokens. Route values and comments stay plain text.
+  function highlight(source) {
+    const fragment=document.createDocumentFragment();
+    const token=/#.*|f?"[^"]*"|\b(?:def|for|in|import|as|return|if|else|from|raise|assert|True|False|None)\b|\b\d+(?:\.\d+)?\b|\b\w+(?=\()/g;
+    source.split('\n').forEach((line,i)=>{
+      if (i) fragment.append('\n');
+      const row=document.createElement('span');
+      row.className='py-line';
+      if (line.trimStart().startsWith('weighted =')) row.classList.add('py-weight');
+      let cursor=0;
+      for (const match of line.matchAll(token)) {
+        const word=match[0];
+        const part=document.createElement('span');
+        part.className=word[0]==='#'?'py-comment':word.includes('"')?'py-string':
+          /^\d/.test(word)?'py-number':line[match.index+word.length]==='('?'py-call':'py-key';
+        part.textContent=word;
+        row.append(line.slice(cursor,match.index),part);
+        cursor=match.index+word.length;
+      }
+      row.append(line.slice(cursor));
+      fragment.append(row);
+    });
+    $('code-source').replaceChildren(fragment);
+  }
+
+  function details() {
+    const edge=diagram.edges.get(focus?.edge);
+    const packet=(edge?.rows || diagram.details.get(focus?.block)?.rows)?.[0];
+    // Inspect the traced head without changing which table the Router edits.
+    const h=focus?.h ?? packet?.head ?? config.head;
+    const routes=tables[h];
+    const head=config.type==='multi-latent'?`Head ${h} · `:'';
+    if (view==='router') return 'The full script uses these expert IDs and normalized weights from the last valid edit.';
+    const deep=config.backend==='deepep';
+    const note=deep?'PyTorch emulates the expanded layout on CPU. No DeepEP kernels run.':'';
+    if (view==='full') return note;
+    if (active==='head-send' || active==='head-return') {
+      const localHeads=MoeModel.headsPerRank(config);
+      const n=config.tokensPerRank*localHeads;
+      const back=active==='head-return';
+      const source=packet?`R${packet.src}`:'Source ranks';
+      const target=packet?`Head ${packet.head} on R${packet.dst}`:'Head ranks';
+      const direction=back?`${target} → ${source}`:`${source} → ${target}`;
+      const size=localHeads===1?String(n):`${localHeads} heads × ${config.tokensPerRank} tokens = ${n}`;
+      return `${direction} · ${size} sub-token${n===1?'':'s'} per peer · Equal splits for every Top-k`;
+    }
+    if (active==='send-split' || active==='return-split') {
+      const back=active==='return-split';
+      const rank=(back?packet?.dst:packet?.src) ?? 0;
+      let {send,receive}=MoeExchange.splitsForRank(diagram.splitSizes,rank);
+      if (back) [send,receive]=[receive,send];
+      return `${head}Rank ${rank} · send [${send.join(', ')}] → receive [${receive.join(', ')}] · rows per peer`;
+    }
+    if (active===example.weightStage) {
+      const t=focus?.t ?? packet?.t ?? routes.findIndex(row=>row.some(a=>a.e===focus?.e));
+      if (t<0 && focus?.e!=null) return `${head}E${focus.e} received no tokens.`;
+      const index=t<0?0:t;
+      const terms=routes[index].map(a=>`${Number(a.w.toPrecision(4))} × E${a.e}(t${index})`);
+      return `${head}y${index} = ${terms.join(' + ')}${deep?' · '+note:''}`;
+    }
+    return note;
+  }
+
+  function render(reset=true) {
+    if (panel.hidden) return;
+    const full=view==='full';
+    const step=full?example:example.stages.get(view==='router'?'router':active);
+    $('code-title').textContent=full?example.filename:step.title;
+    $('copy-code').title=full?'Copy the runnable script':'Copy the selected excerpt';
+    $('code-tabs').querySelectorAll('button').forEach(button=>{
+      button.setAttribute('aria-pressed',button.dataset.view===view);
+    });
+    panel.classList.toggle('full-script',full);
+    const note=details();
+    $('code-note').textContent=note;
+    $('code-note').hidden=!note;
+    $('run-mode').textContent=config.ranks===1?'CPU · BF16':'CPU · Gloo · BF16';
+    $('run-command').textContent=example.command;
+    if ($('code-source').textContent!==step.source) highlight(step.source);
+    if (reset) $('code-scroll').scrollTo(0,0);
+  }
+
+  function stageFor(trace) {
+    if (trace?.operation) return trace.operation;
+    if (trace?.e!=null) return 'experts';
+    if (trace?.t!=null) return example.weightStage;
+    if (trace?.block) {
+      const key=trace.block;
+      if (config.type==='multi-latent') return key.startsWith('c')?'head-return':'head-send';
+      if (key.startsWith('fork-')) return 'dispatch';
+      if (key.startsWith('merge-')) return 'combine';
+      return key.startsWith('c')?'return-split':'send-split';
+    }
+    const kind=diagram.edges.get(trace?.edge)?.kind;
+    if (kind==='expert-in' || kind==='expert-out') return 'experts';
+    if (config.backend==='facet') return ({dispatch:'gather',combine:'scatter'})[kind] || kind;
+    if (kind==='expand') return 'dispatch';
+    if (kind==='reduce') return 'combine';
+    return kind;
+  }
+
+  function update(c,headRoutes,flow,pinned) {
+    config=c;
+    tables=headRoutes;
+    diagram=flow;
+    example=MoeExchange.program(c,headRoutes);
+    focus=pinned;
+    const next=stageFor(pinned) ?? active;
+    active=example.stages.has(next)?next:example.weightStage;
+    render(false);
+  }
+
+  function select(trace) {
+    focus=trace;
+    const stage=stageFor(trace);
+    if (!example.stages.has(stage)) return;
+    active=stage;
+    view='stage';
+    // A deliberate close keeps the full canvas available during tracing.
+    if (trace.operation && !dismissed) show(true);
+    else render();
+  }
+
+  function toggle() {
+    dismissed=!panel.hidden;
+    show(!dismissed);
+    panel.dispatchEvent(new Event('viewchange'));
+  }
+  $('toggle-code').addEventListener('click',toggle);
+  $('close-code').addEventListener('click',()=>{
+    toggle();
+    $('toggle-code').focus({preventScroll:true});
+  });
+  $('code-tabs').addEventListener('click',event=>{
+    if (!event.target.dataset.view) return;
+    view=event.target.dataset.view;
+    render();
+    panel.dispatchEvent(new Event('viewchange'));
+  });
+
+  function copyButton(id,target) {
+    const button=$(id), label=button.textContent;
+    let timer;
+    button.addEventListener('click',async()=>{
+      try {
+        await navigator.clipboard.writeText($(target).textContent);
+        button.textContent='Copied';
+      } catch {
+        // A local file or non-secure origin can lack clipboard permission.
+        const range=document.createRange();
+        range.selectNodeContents($(target));
+        const selection=window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        button.textContent='Use Ctrl/Cmd + C';
+      }
+      clearTimeout(timer);
+      timer=setTimeout(()=>{button.textContent=label;},1800);
+    });
+  }
+  copyButton('copy-code','code-source');
+  copyButton('copy-command','run-command');
+  $('save-code').addEventListener('click',()=>{
+    const link=document.createElement('a');
+    link.href=URL.createObjectURL(new Blob([example.source],{type:'text/x-python;charset=utf-8'}));
+    link.download=example.filename;
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),10000);
+  });
+  function snapshot() {
+    return panel.hidden?null:{stage:active,view};
+  }
+  function open(stage,tab) {
+    if (!example.stages.has(stage)) return;
+    active=stage;
+    view=tab;
+    show(true);
+  }
+  return {update,select,snapshot,open};
+})();

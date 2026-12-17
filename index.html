@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="Trace tokens through routing, dispatch, expert computation and combine in a forward MoE pass.">
+  <title>MoE Scope · Forward explorer</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1><a href="./">MoE Scope</a></h1>
+    <div class="configuration" role="group" aria-label="Model configuration">
+      <label class="wide">MoE type<select id="moe-type">
+        <option value="standard">Standard MoE</option>
+        <option value="latent">LatentMoE</option>
+        <option value="multi-latent">Multi-head LatentMoE</option>
+        <option value="facet">FacetMoE</option>
+      </select></label>
+      <label><span id="expert-label">Experts</span><select id="experts"></select></label>
+      <label id="heads-field" hidden>Heads<select id="heads"><option selected>2</option><option>4</option><option>8</option></select></label>
+      <label><span id="rank-label">EP ranks</span><select id="ranks"></select></label>
+      <label>Tokens / rank<input id="tokens-per-rank" type="number" min="1" max="16" step="1" value="4"></label>
+      <label>Top-k<select id="topk"></select></label>
+      <label class="wide" id="backend-field">Backend<select id="backend"><option value="a2a" selected>Standard All-to-All</option><option value="hp" hidden>Head Parallel</option><option value="deepep">DeepEP v2 (expanded)</option><option value="facet" hidden>AllGather / ReduceScatter</option><option value="local" hidden>Local only</option></select></label>
+    </div>
+    <nav aria-label="Project links">
+      <button type="button" id="copy-link" class="project-button" title="Copy a link with the current settings and routing">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>
+        </svg><span id="copy-label" aria-live="polite">Copy link</span>
+      </button>
+      <a id="github-link" class="project-button" href="https://github.com/niyunsheng/MoEScope" target="_blank" rel="noopener noreferrer" title="Open MoE Scope on GitHub">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38l-.01-1.49c-2.23.49-2.7-.94-2.7-.94-.36-.92-.89-1.17-.89-1.17-.73-.49.05-.48.05-.48.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.34.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.88.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.67 7.67 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48l-.01 2.19c0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+        </svg>GitHub
+      </a>
+    </nav>
+  </header>
+  <main>
+    <div class="explorer-layout">
+      <aside class="panel router-panel" aria-label="Router configuration">
+        <div class="panel-heading"><h2>Router</h2><span id="route-size" class="badge"></span></div>
+        <div id="head-nav" role="group" aria-label="Select the head to edit" hidden></div>
+        <div class="router-tools">
+          <select id="preset" aria-label="Routing preset">
+            <option value="random" selected>Random routing</option>
+            <option value="balanced">Balanced</option>
+            <option id="local-preset" value="local">Prefer local</option>
+            <option value="hot">Hot experts</option>
+            <option value="custom" disabled>Custom</option>
+          </select>
+          <label class="seed-control" for="seed">Seed
+            <input id="seed" type="number" min="0" max="4294967295" step="1" required title="Replay the weights and any random expert IDs">
+          </label>
+          <button id="random-routes" title="Generate a new seed, routes and weights">
+            <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M1 4h2c4 0 5 8 9 8h3m-2-2 2 2-2 2M1 12h2c1.4 0 2.5-1 3.4-2.2M9.6 6.2C10.5 5 11.2 4 12.5 4H15m-2-2 2 2-2 2"/>
+            </svg>Random
+          </button>
+        </div>
+        <p class="muted" id="route-hint"></p>
+        <p id="link-warning" role="alert" hidden>Custom routing could not be restored. Showing the original preset.</p>
+        <label class="weight-toggle"><input id="edit-weights" type="checkbox"> Edit routing weights</label>
+        <div id="route-editor" class="route-editor"></div>
+        <p id="route-status" class="route-status" role="status" aria-live="polite"></p>
+      </aside>
+      <section class="workspace">
+        <div class="canvas-heading">
+          <h2>Forward dataflow</h2>
+          <span id="view-note" hidden></span>
+          <div class="legend" id="line-legend">
+            <span class="line-key">Local</span><span class="line-key dashed">Cross-rank</span>
+          </div>
+          <button id="toggle-code" class="code-button" aria-controls="code-panel" aria-expanded="false">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+              <path d="m5 4-4 4 4 4m6-8 4 4-4 4M9.5 2 6.5 14"/>
+            </svg>PyTorch
+          </button>
+        </div>
+        <p id="diagram-error" class="muted" role="alert" hidden>Could not load the diagram. Reload the page or open index.html with its JavaScript files in the same folder.</p>
+        <noscript>Enable JavaScript to explore the diagram.</noscript>
+        <div class="diagram-scroll" tabindex="0" aria-label="MoE forward dataflow from left to right">
+          <div class="diagram-inner">
+            <svg id="diagram-heading" role="group" aria-label="Highlight operations"></svg>
+            <svg id="diagram" role="group" aria-label="Select a line to inspect its endpoints, or select a token, expert or block to trace its path"></svg>
+          </div>
+        </div>
+        <div class="canvas-foot">
+          <span id="trace-info" aria-live="polite"></span>
+          <button id="clear-trace" hidden>Clear trace</button>
+        </div>
+        <section id="code-panel" aria-label="PyTorch forward example" hidden>
+          <div class="code-toolbar">
+            <div id="code-tabs" role="group" aria-label="Code view">
+              <button data-view="stage" aria-pressed="true">Stage</button>
+              <button data-view="router" aria-pressed="false">Router</button>
+              <button data-view="full" aria-pressed="false">Full script</button>
+            </div>
+            <h3 id="code-title"></h3>
+            <div class="code-actions">
+              <button id="copy-code" aria-live="polite">Copy</button>
+              <button id="save-code" class="code-button" title="Download the full Python script for this configuration">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M8 1v9M4 6l4 4 4-4M2 10v4h12v-4"/>
+                </svg>Download .py
+              </button>
+              <button id="close-code" aria-label="Close code panel">×</button>
+            </div>
+          </div>
+          <p id="code-note" hidden></p>
+          <pre id="code-scroll" tabindex="0" aria-labelledby="code-title"><code id="code-source"></code></pre>
+          <div class="code-run">
+            <code id="run-command"></code>
+            <button id="copy-command" aria-live="polite">Copy command</button>
+            <span id="run-mode"></span>
+          </div>
+        </section>
+      </section>
+    </div>
+    <footer id="references"><span>MoE Scope · Interactive teaching model</span><nav><a href="https://github.com/deepseek-ai/DeepEP">DeepEP ↗</a><a href="https://arxiv.org/abs/2601.18089">LatentMoE ↗</a><a href="https://arxiv.org/abs/2602.04870">MH LatentMoE ↗</a><a href="https://arxiv.org/abs/2612.12992">FacetMoE ↗</a></nav></footer>
+  </main>
+  <!-- Classic scripts also run when the page is opened directly from disk. -->
+  <script src="./model.js"></script>
+  <script src="./share.js"></script>
+  <script src="./flow.js"></script>
+  <script src="./buffers.js"></script>
+  <script src="./diagram.js"></script>
+  <script src="./exchange.js"></script>
+  <script src="./inspector.js"></script>
+  <script src="./app.js"></script>
+  <script>
+    if (!document.querySelector('#diagram .expert')) {
+      document.getElementById('diagram-error').hidden = false;
+    }
+  </script>
+</body>
+</html>
