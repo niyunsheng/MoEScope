@@ -163,17 +163,27 @@ const MoeFlow = (() => {
 
   // One full-width token layout per rank, independent of routing and head count.
   // S0 sits above the routed rows and never enters their communication buffers.
-  function rankLayout(c,routedHeight) {
+  function rankLayout(c,routedHeight,loads=null) {
     const hp=c.type==='multi-latent', margin=c.type==='latent'?92:0;
-    const band=c.shared===1?46:0, rankHeight=routedHeight+band;
+    const band=c.shared===1?46:0;
     const n=c.tokens/c.ranks;
+    // Expert Choice can return zero to E results per token. Reserve one slot
+    // per returned row, while keeping unselected tokens visible.
+    const sizes=loads?.map(count=>Math.max(34,count*21));
+    const occupied=Array.from({length:c.ranks},(_,r)=>
+      sizes?sizes.slice(r*n,(r+1)*n).reduce((sum,h)=>sum+h,0):0);
+    routedHeight=Math.max(routedHeight,Math.max(...occupied)+20);
+    const rankHeight=routedHeight+band, tokens=[];
     const ranks=Array.from({length:c.ranks},(_,rank)=>{
       const y=top+rank*rankHeight, routedTop=y+band;
+      const slack=(routedHeight-20-occupied[rank])/n;
+      let cursor=routedTop+10;
+      for (let i=0;i<n;i++) {
+        const t=rank*n+i, height=slack+(sizes?.[t]||0);
+        tokens.push({t,src:rank,y:cursor+height/2,height,hits:loads?.[t]});
+        cursor+=height;
+      }
       return {rank,y,routedTop,mid:routedTop+routedHeight/2};
-    });
-    const tokens=Array.from({length:c.tokens},(_,t)=>{
-      const src=Math.floor(t/n);
-      return {t,src,y:ranks[src].routedTop+10+center(t%n,n)*(routedHeight-20)};
     });
     const input=hp?headX.input:columns[0]-margin, output=hp?headX.output:columns[8]+margin;
     const prefix=hp||margin?'raw-':'';
@@ -284,9 +294,12 @@ const MoeFlow = (() => {
     const perRank = c.tokens / c.ranks;
     // With two or more experts per rank, even every token can fan out on
     // the same rank. Allow 8px per compact junction and a small gutter.
-    const junctionSpace=facet || (localCount>1 && c.k>1) ? c.tokens*10 : 0;
-    const space=Math.max(108,localCount*60,perRank*30,perRank*c.k*21,c.experts*16+c.ranks*28,junctionSpace);
-    const layout=rankLayout(c,space+20);
+    const choice=c.type==='expert-choice';
+    const junctionSpace=facet || (localCount>1 && (choice || c.k>1)) ? c.tokens*10 : 0;
+    const minSpace=Math.max(108,localCount*60,perRank*30,choice?0:perRank*c.k*21,
+      c.experts*16+c.ranks*28,junctionSpace);
+    const layout=rankLayout(c,minSpace+20,choice?routes.map(row=>row.length):null);
+    const space=layout.routedHeight-20;
     const y=(rank,i,count)=>layout.ranks[rank].routedTop+10+center(i,count)*space;
     const experts = Array.from({length: c.experts}, (_, e) => ({
       e, rank: Math.floor(e / localCount), members: [],
@@ -298,8 +311,9 @@ const MoeFlow = (() => {
     const splits=packed ? splitBuffers(c,packets) : [];
     for(const split of splits) positionSplit(split,layout);
     for (const p of packets) {
-      p.source=layout.tokens[p.t].y;
-      if (slots) positionSlots(p,c.k,p.source,space/perRank);
+      const token=layout.tokens[p.t];
+      p.source=token.y;
+      if (slots) positionSlots(p,token.hits??c.k,p.source,token.height);
       for(const a of p.branches) experts[a.e].members.push(a);
     }
     const fanOut=deep && packets.some(p=>p.branches.length>1);
@@ -314,7 +328,7 @@ const MoeFlow = (() => {
         }
       }
     }
-    return {...layout,packets,splits,slots,experts,localOnly,deep,facet,lane:layout.rankHeight};
+    return {...layout,packets,splits,slots,experts,localOnly,deep,facet,choice,lane:layout.rankHeight};
   }
 
   // Each connection knows both its endpoints and its logical rows. Several

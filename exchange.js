@@ -1,6 +1,6 @@
 const MoeExchange = (() => {
   'use strict';
-  const {headCount, headsPerRank} = typeof module !== 'undefined' && module.exports ? require('./model.js') : MoeModel;
+  const {headCount, headsPerRank, choiceLogits, editorRows, routesFor} = typeof module !== 'undefined' && module.exports ? require('./model.js') : MoeModel;
 
   function splitsForRank(matrix,rank) {
     return {send:matrix[rank],receive:matrix.map(row=>row[rank])};
@@ -19,6 +19,40 @@ const MoeExchange = (() => {
     });
     return `${name} = torch.tensor([\n${data.join('\n')}\n], dtype=torch.${dtype})`;
   }
+
+  function choiceRouter(c,routes) {
+    const picks=editorRows(c,routes);
+    const random=editorRows(c,routesFor(c,'random',c.seed));
+    const replay=picks.some((row,e)=>row.some(({t,w},j)=>t!==random[e][j].t || w!==random[e][j].w));
+    const tensor=(rows,dtype)=>`torch.tensor([\n${rows.map(row=>'    '+JSON.stringify(row)+',').join('\n')}\n], dtype=torch.${dtype})`;
+    const gather=c.ranks===1?'scores = local_scores':`# Select over the full EP group before any activation dispatch.
+parts = [torch.empty_like(local_scores) for _ in range(EP)]
+dist.all_gather(parts, local_scores)
+scores = torch.cat(parts)`;
+    const selection=replay?`# Replay the preset or edited picks directly, [expert, capacity].
+token_ids = ${tensor(picks.map(row=>row.map(a=>a.t)),'long')}
+gates = ${tensor(picks.map(row=>row.map(a=>a.w)),'float32')}`:
+      `# Seeded example logits, [token, expert]. Normalize across experts.
+logits = ${tensor(choiceLogits(c,c.seed),'float64')}
+local_scores = logits.view(EP, N, EXPERTS)[rank].softmax(dim=-1)
+${gather}
+# Each expert picks tokens independently. Preserve their original scores.
+gates, token_ids = scores.T.topk(CAPACITY, dim=1)
+gates = gates.round(decimals=6).float()`;
+
+    return `${selection}
+
+# Transpose picks into a token-major lookup. -1 marks an unselected pair.
+ids = torch.full((EP * N, EXPERTS), -1, dtype=torch.long)
+weights = torch.zeros(EP * N, EXPERTS)
+experts = torch.arange(EXPERTS)[:, None].expand_as(token_ids)
+ids[token_ids, experts] = experts
+weights[token_ids, experts] = gates
+assert torch.all((ids >= 0).sum(0) == CAPACITY)
+EXPERT_IDS = ids.view(1, EP, N, EXPERTS)
+WEIGHTS = weights.view(1, EP, N, EXPERTS)`;
+  }
+
 
   // A rank starts with full tokens. After the first transpose it owns
   // complete heads, including every expert and every token for those heads.
@@ -71,6 +105,7 @@ torch.testing.assert_close(joined, ref.to(DTYPE).reshape(N, WIDTH), rtol=0.01, a
     const {ranks,experts,k,type}=c;
     const local=ranks===1;
     const multiLatent=type==='multi-latent';
+    const choice=type==='expert-choice';
     const shared=c.shared===1;
     const deep=!multiLatent && !local && c.backend==='deepep';
     const facet=!multiLatent && !local && c.backend==='facet';
@@ -93,12 +128,12 @@ torch.testing.assert_close(joined, ref.to(DTYPE).reshape(N, WIDTH), rtol=0.01, a
     const bf16Combine=!local && !facet && !multiLatent;
     const mode = multiLatent?'Head Parallel':local?'Local only':deep?'DeepEP expanded layout in PyTorch (no DeepEP kernels)':
       facet?'AllGather / ReduceScatter':'All-to-All';
-    add(null,null,`# MoE Scope | ${mode} | CPU | BF16 | Forward only
+    add(null,null,`# MoE Scope | ${choice?'Expert Choice MoE | ':''}${mode} | CPU | BF16 | Forward only
 # ${command}
 import torch
 import torch.nn.functional as F${local?'':'\nimport torch.distributed as dist'}
 
-${parallel}, EXPERTS, N, K = ${ranks}, ${experts}, ${c.tokens/ranks}, ${k}  # N tokens per rank
+${parallel}, EXPERTS, N, ${choice?'CAPACITY':'K'} = ${ranks}, ${experts}, ${c.tokens/ranks}, ${k}  # N tokens per rank
 ${multiLatent?`WIDTH = 16  # Small example model width
 HEADS = ${numHeads}
 HEAD_DIM = WIDTH // HEADS
@@ -110,7 +145,8 @@ ${local?'rank = 0':`dist.init_process_group("gloo")
 rank = dist.get_rank()
 if dist.get_world_size() != ${parallel}:
     raise RuntimeError(f"Launch with {${parallel}} processes")`}`);
-    add('router','Router',`# [head, source rank, token, Top-k slot], copied from the editor
+    if (choice) add('router','Expert Choice router',choiceRouter(c,heads[0]));
+    else add('router','Router',`# [head, source rank, token, Top-k slot], copied from the editor
 ${table('EXPERT_IDS',heads,c,'e','long')}
 ${table('WEIGHTS',heads,c,'w','float32')}
 # Each token's weights already sum to one.
@@ -128,14 +164,20 @@ torch.testing.assert_close(WEIGHTS.sum(-1), torch.ones_like(WEIGHTS[..., 0]))`);
     add(null,null,expert);
     add(null,null,multiLatent?`def moe(x, head):
     # All tokens for one head. Every expert of this head is local.`:`def moe(x, ids, weights):
-    # x [N, D], ids and weights [N, K]
+    # x [N, D], ids and weights [N, ${choice?'EXPERTS':'K'}]
     D = x.size(1)`);
+    const choiceOrder=`# Flatten only selected pairs. A token can appear zero or more times.
+tokens, flat_ids = torch.where(ids >= 0)
+order = flat_ids.argsort(stable=True)`;
     if (local || multiLatent) {
       const router=multiLatent?`# Match the editor's Top-k outputs to the received source-major rows.
 ids = EXPERT_IDS[head].reshape(HEAD_PARALLEL * N, K)
 weights = WEIGHTS[head].reshape(HEAD_PARALLEL * N, K)
 `:'';
-      stage('reorder','Reorder',`${router}# Sorted slots point straight to the input tokens.
+      stage('reorder','Reorder',choice?`${choiceOrder}
+batch = x[tokens[order]]
+row_weights = weights[tokens, flat_ids][order]
+counts = torch.bincount(flat_ids, minlength=EXPERTS)`:`${router}# Sorted slots point straight to the input tokens.
 order = ids.flatten().argsort(stable=True)
 batch = x[order // K]
 row_weights = weights.flatten()[order]
@@ -158,7 +200,9 @@ all_x, all_ids, all_w = gather(x), gather(ids), gather(weights)`);
         stage('expand','Dispatch / Local routing',group);
       } else {
         stage('dispatch','DeepEP dispatch · PyTorch reference',`# One activation per (destination rank, token), even with several hits.
-pairs = ((ids // LOCAL) * N + torch.arange(N)[:, None]).unique(sorted=True)
+${choice?`selected, selected_ids = torch.where(ids >= 0)
+pairs = ((selected_ids // LOCAL) * N + selected).unique(sorted=True)`:
+'pairs = ((ids // LOCAL) * N + torch.arange(N)[:, None]).unique(sorted=True)'}
 tokens = pairs % N
 sizes = torch.bincount(pairs // N, minlength=EP)
 incoming = torch.empty_like(sizes)
@@ -178,11 +222,14 @@ all_w = exchange(weights[tokens], send, recv)
 ${group}`);
       }
     } else {
-      stage('reorder','Dispatch / Reorder',`# A flat slot i belongs to token i // K. Each destination owns LOCAL experts.
+      const order=choice?`${choiceOrder}
+send_x = x[tokens[order]]
+send_w = weights[tokens, flat_ids][order]`:`# A flat slot i belongs to token i // K. Each destination owns LOCAL experts.
 flat_ids = ids.flatten()
 order = flat_ids.argsort(stable=True)
 send_x = x[order // K]
-send_w = weights.flatten()[order]
+send_w = weights.flatten()[order]`;
+      stage('reorder','Dispatch / Reorder',`${order}
 send_counts = torch.bincount(flat_ids, minlength=EXPERTS).view(EP, LOCAL)`);
       stage('send-split','Dispatch / All-to-All',`# Exchange expert counts first. Rows of recv_counts are source ranks.
 recv_counts = torch.empty_like(send_counts)
@@ -244,11 +291,21 @@ dist.all_to_all_single(returned, send_y, output_split_sizes=send,
     if (!deep && !facet) {
       const remote=!local && !multiLatent;
       const prefix=remote?'Combine / ':'';
-      const shape=multiLatent?'HEAD_PARALLEL * N, K, HEAD_DIM':'N, K, D';
-      stage('restore',prefix+'Un-reorder',`# Undo the initial expert sort to recover [token, Top-k slot, feature].
-restored = ${remote?'returned':'weighted'}[order.argsort()].view(${shape})`);
-      stage('sum',prefix+'Sum',`# The expert outputs are already weighted. Sum the Top-k slots in FP32.
+      const undo=`${remote?'returned':'weighted'}[order.argsort()]`;
+      if (choice) {
+        stage('restore',prefix+'Un-reorder',`# Restore the original order of selected (token, expert) pairs.
+restored = ${undo}`);
+        stage('sum',prefix+'Sum',`# Accumulate variable numbers of contributions. Unselected rows stay zero.
+out = torch.zeros_like(x, dtype=torch.float32)
+out.index_add_(0, tokens, restored.float())
+return out.to(DTYPE)`);
+      } else {
+        const shape=multiLatent?'HEAD_PARALLEL * N, K, HEAD_DIM':'N, K, D';
+        stage('restore',prefix+'Un-reorder',`# Undo the initial expert sort to recover [token, Top-k slot, feature].
+restored = ${undo}.view(${shape})`);
+        stage('sum',prefix+'Sum',`# The expert outputs are already weighted. Sum the Top-k slots in FP32.
 return restored.float().sum(dim=1).to(DTYPE)`);
+      }
     }
     if (!multiLatent) {
       add(null,null,`def checked_forward(x):
@@ -260,7 +317,7 @@ return restored.float().sum(dim=1).to(DTYPE)`);
     ref = torch.zeros_like(x, dtype=torch.float32)
     for t in range(N):
         for j, e in enumerate(ids[t].tolist()):
-            value = expert(x[t:t + 1], e)[0]
+${choice?'            if e < 0:\n                continue\n':''}            value = expert(x[t:t + 1], e)[0]
             contribution = weights[t, j] * value.float()
             ref[t] += contribution${bf16Combine?'.to(DTYPE).float()  # BF16 combine input':''}
     ${deep?'# DeepEP also rounds each rank-local partial sum to BF16.\n    ':''}torch.testing.assert_close(y, ref.to(DTYPE), rtol=${deep?'0.02, atol=0.02':'0.01, atol=0.002'})
@@ -296,7 +353,7 @@ ref_output = (routed.float() + ref_shared.float()).to(DTYPE)
 torch.testing.assert_close(output, ref_output, rtol=0.01, atol=0.002)`);
     }
     add(null,null,`assert output.shape == inputs.shape and torch.isfinite(output).all()
-print(f"R{rank} | {N} tokens | Top-{K} | reference passed | y[0, :4] = {output[0, :4].tolist()}")${local?'':'\ndist.destroy_process_group()'}`);
+print(f"R{rank} | {N} tokens | ${choice?'Capacity {CAPACITY}':'Top-{K}'} | reference passed | y[0, :4] = {output[0, :4].tolist()}")${local?'':'\ndist.destroy_process_group()'}`);
 
     // Show the helper with each excerpt, but define it only once in the script.
     for (const id of ['experts','shared']) {

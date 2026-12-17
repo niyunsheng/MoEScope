@@ -12,6 +12,7 @@
     <div class="configuration" role="group" aria-label="Model configuration">
       <label class="wide">MoE type<select id="moe-type">
         <option value="standard">DeepSeekMoE</option>
+        <option value="expert-choice">Expert Choice MoE</option>
         <option value="latent">LatentMoE</option>
         <option value="multi-latent">Multi-head LatentMoE</option>
         <option value="facet">FacetMoE</option>
@@ -21,7 +22,7 @@
       <label id="heads-field" hidden>Heads<select id="heads"><option selected>2</option><option>4</option><option>8</option></select></label>
       <label><span id="rank-label">EP ranks</span><select id="ranks"></select></label>
       <label>Tokens / rank<input id="tokens-per-rank" type="number" required min="1" max="16" step="1" value="4"></label>
-      <label>Top-k<select id="topk"></select></label>
+      <label><span id="topk-label">Top-k</span><select id="topk"></select></label>
       <label class="wide" id="backend-field">Backend<select id="backend"><option value="a2a" selected>All-to-All</option><option value="hp" hidden>Head Parallel</option><option value="deepep">DeepEP v2 (expanded)</option><option value="facet" hidden>AllGather / ReduceScatter</option><option value="local" hidden>Local only</option></select></label>
     </div>
     <nav aria-label="Project links">
@@ -47,7 +48,7 @@
             <option value="random" selected>Random routing</option>
             <option value="balanced">Balanced</option>
             <option id="local-preset" value="local">Prefer local</option>
-            <option value="hot">Hot experts</option>
+            <option id="hot-preset" value="hot">Hot experts</option>
             <option value="custom" disabled>Custom</option>
           </select>
           <label class="seed-control" for="seed">Seed
@@ -63,6 +64,7 @@
         <p id="link-warning" role="alert" hidden>Custom routing could not be restored. Showing the original preset.</p>
         <label class="weight-toggle"><input id="edit-weights" type="checkbox"> Edit routing weights</label>
         <div id="route-editor" class="route-editor"></div>
+        <div id="token-coverage" hidden></div>
         <p id="route-status" class="route-status" role="status" aria-live="polite"></p>
       </aside>
       <section class="workspace">
@@ -118,7 +120,7 @@
         </section>
       </section>
     </div>
-    <footer id="references"><span>MoE Scope · Interactive teaching model</span><nav><a href="https://arxiv.org/abs/2401.06066">DeepSeekMoE ↗</a><a href="https://github.com/deepseek-ai/DeepEP">DeepEP ↗</a><a href="https://arxiv.org/abs/2601.18089">LatentMoE ↗</a><a href="https://arxiv.org/abs/2602.04870">MH LatentMoE ↗</a><a href="https://arxiv.org/abs/2612.12992">FacetMoE ↗</a></nav></footer>
+    <footer id="references"><span>MoE Scope · Interactive teaching model</span><nav><a href="https://arxiv.org/abs/2401.06066">DeepSeekMoE ↗</a><a href="https://arxiv.org/abs/2202.09368">Expert Choice ↗</a><a href="https://github.com/deepseek-ai/DeepEP">DeepEP ↗</a><a href="https://arxiv.org/abs/2601.18089">LatentMoE ↗</a><a href="https://arxiv.org/abs/2602.04870">MH LatentMoE ↗</a><a href="https://arxiv.org/abs/2612.12992">FacetMoE ↗</a></nav></footer>
   </main>
   <!-- Classic scripts also run when the page is opened directly from disk. -->
   <script src="./model.js"></script>

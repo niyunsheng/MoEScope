@@ -3,6 +3,7 @@ const MoeModel = (() => {
 
   const defaultSeed = 42;
   const defaultHeads = 2;
+  const defaultCapacity = 1;
   const headCount = c => c.type==='multi-latent' ? (c.heads ?? defaultHeads) : 1;
   function headsPerRank(c) {
     const count=headCount(c);
@@ -35,7 +36,64 @@ const MoeModel = (() => {
     };
   }
 
+  // Compute probabilities across experts first. Each expert then competes
+  // for tokens across the full EP group, retaining the original gate values.
+  function choiceLogits(c,seed=defaultSeed) {
+    const random=generator(seed);
+    return Array.from({length:c.tokens},()=>Array.from({length:c.experts},()=>
+      Number((4*random()-2).toFixed(6))));
+  }
+
+  function expertChoices(c,preset,seed) {
+    const scores=choiceLogits(c,seed).map(row=>{
+      const exp=row.map(Math.exp), sum=exp.reduce((a,b)=>a+b,0);
+      return exp.map(x=>x/sum);
+    });
+    const n=c.tokens/c.ranks, local=c.experts/c.ranks;
+    return Array.from({length:c.experts},(_,e)=>{
+      let ids;
+      if (preset==='random') {
+        ids=scores.map((_,t)=>t).sort((a,b)=>scores[b][e]-scores[a][e]).slice(0,c.k);
+      } else {
+        const first=Math.floor(e/local)*n, offset=(e%local)*c.k;
+        ids=Array.from({length:c.k},(_,j)=>{
+          if (preset==='hot') return j;
+          if (preset!=='local') return (e*c.k+j)%c.tokens;
+          return j<n ? first+(offset+j)%n : (first+j)%c.tokens;
+        });
+      }
+      return ids.map(t=>({t,w:Number(scores[t][e].toFixed(6))}));
+    });
+  }
+
+  // The editor is expert-major. The forward pass uses variable-length
+  // token rows, including an empty row if no expert selects that token.
+  function editorRows(c,routes) {
+    if (c.type!=='expert-choice') return routes;
+    const rows=Array.from({length:c.experts},()=>[]);
+    routes.forEach((row,t)=>row.forEach(({e,w,pick})=>{rows[e][pick]={t,w};}));
+    return rows;
+  }
+
+  function validateEditor(rows,c) {
+    if (c.type!=='expert-choice') return validateRoutes(rows,c);
+    if (rows.length!==c.experts || c.k<1 || c.k>c.tokens) throw new Error('Invalid expert capacity.');
+    const routes=Array.from({length:c.tokens},()=>[]);
+    rows.forEach((row,e)=>{
+      if (row.length!==c.k || new Set(row.map(a=>a.t)).size!==c.k)
+        throw new Error(`E${e} must select ${c.k} distinct tokens.`);
+      row.forEach(({t,w},pick)=>{
+        if (!Number.isInteger(t) || t<0 || t>=c.tokens) throw new Error(`E${e} needs token IDs 0–${c.tokens-1}.`);
+        if (!Number.isFinite(w) || w<0 || w>1) throw new Error(`E${e} needs weights between 0 and 1.`);
+        routes[t].push({e,w,pick});
+      });
+    });
+    return routes;
+  }
+
+
   function routesFor(c, preset = 'random', seed = defaultSeed, head = 0) {
+    if (c.type==='expert-choice') return validateEditor(expertChoices(c,preset,seed),c);
     if (c.k>c.experts) throw new RangeError('Top-k cannot exceed the number of experts.');
     // Give each head a repeatable stream without changing earlier heads when more are added.
     const random = generator(head===0 ? seed : (seed ^ Math.imul(head,0x9e3779b9)) >>> 0);
@@ -117,7 +175,8 @@ const MoeModel = (() => {
   }
 
   return {
-    defaultSeed, defaultExperts, expertOptions, topKOptions, rankOptions,
+    defaultSeed, defaultExperts, defaultCapacity, expertOptions, topKOptions, rankOptions,
+    choiceLogits, editorRows, validateEditor,
     headCount, headsPerRank, headRank, headSuffix, routesFor, validateRoutes, assignments, payloads
   };
 })();

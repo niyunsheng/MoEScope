@@ -127,6 +127,17 @@ h2 { font-size: 14px; font-weight: 600; margin: 0; }
   appearance: textfield;
 }
 .route-weight input::-webkit-inner-spin-button { appearance: none; margin: 0; }
+#token-coverage { margin-top: 12px; color: #536479; font-size: 11px; }
+#token-coverage p { margin: 0 0 6px; font-weight: 600; }
+#token-coverage div { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 4px; max-height: 116px; overflow: auto; }
+#token-coverage button {
+  display: flex; justify-content: space-between; align-items: center; padding: 5px;
+  font: 10px ui-monospace, monospace; border-color: var(--line); color: #465e78;
+}
+#token-coverage span { font-weight: 700; }
+#token-coverage [data-count="0"] { color: #9a560f; background: #fff7ea; border-color: #f2d4a5; }
+#token-coverage button:is(:hover,.highlight) { color: #1558a6; border-color: var(--accent); background: #e9f2ff; }
+.router-panel:has(#token-coverage:not([hidden])) .route-editor { max-height: max(200px, calc(100dvh - 480px)); }
 .route-status { margin: 10px 0 0; color: var(--muted); font-size: 10px; line-height: 1.6; }
 .route-status[data-state=invalid] { color: #b34737; }
 .badge { font-size: 10px; color: var(--muted); }
@@ -281,6 +292,8 @@ footer nav { display: flex; gap: 12px; flex-wrap: wrap; }
   stroke: color-mix(in srgb, var(--expert) 36%, white);
   stroke-width: 3;
 }
+.endpoint.unselected rect { stroke: #d6a359; fill: #fff7ea; stroke-dasharray: 3 2; }
+.endpoint.unselected text { fill: #9a560f; }
 .endpoint.matched rect { fill: #e5effe; stroke: #276cc5; stroke-width: 1.8; }
 .endpoint.matched text { fill: #174c98; }
 .tracing :is(.endpoint,.expert,.batch,.junction):not(.matched) { opacity: .24; }
@@ -298,7 +311,7 @@ footer nav { display: flex; gap: 12px; flex-wrap: wrap; }
   .configuration label { gap: 4px; }
   .configuration select, .configuration input[type=number] { width: 46px; }
 }
-@media(max-width:1415px) {
+@media(max-width:1425px) {
   .topbar { flex-wrap: wrap; gap: 10px; }
   .configuration { order: 2; flex-basis: 100%; padding-left: 0; border: 0; }
   .diagram-scroll { max-height: max(440px, calc(100dvh - 214px)); }

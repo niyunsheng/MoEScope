@@ -43,6 +43,9 @@ const MoeInspector = (() => {
     const h=focus?.h ?? packet?.head ?? config.head;
     const routes=tables[h];
     const head=config.type==='multi-latent'?`Head ${h} · `:'';
+    if (view==='router' && config.type==='expert-choice') {
+      return 'Each expert selects across all ranks. Fixed or edited picks replay directly. Selected scores keep their original scale.';
+    }
     if (view==='router') return 'The full script uses these expert IDs and normalized weights from the last valid edit.';
     const deep=config.backend==='deepep';
     const note=deep?'PyTorch emulates the expanded layout on CPU. No DeepEP kernels run.':'';
@@ -81,6 +84,7 @@ const MoeInspector = (() => {
       const latent=config.type==='latent';
       const suffix=head?MoeModel.headSuffix(h):'';
       const input=(latent||head?'z':'t')+index+suffix;
+      if (!routes[index].length) return `y${index} = ${config.shared?'S0(t'+index+')':'0'} · No routed expert selected this token.`;
       const terms=routes[index].map(a=>`${Number(a.w.toPrecision(4))} × E${a.e}(${input})`).join(' + ');
       if (head) {
         const add=config.shared?' · Add S0 once after concat + projection.':'';

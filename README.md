@@ -2,13 +2,15 @@
 
 [Open the interactive demo](https://niyunsheng.github.io/MoEScope/)
 
-Trace how tokens move between ranks during a forward pass in DeepSeekMoE, LatentMoE, Multi-head LatentMoE, and FacetMoE.
+Trace how tokens move between ranks during a forward pass in DeepSeekMoE, Expert Choice MoE, LatentMoE, Multi-head LatentMoE, and FacetMoE.
 
 ## Try it
 
 In the [DeepEP example](https://niyunsheng.github.io/MoEScope/?backend=deepep&token=1), token `t1` crosses from Rank 0 to Rank 1 once for both E6 and E5. Switch to **All-to-All** to see one row per expert.
 
-Set **Shared experts** to `1` to run one full-width expert per token on its original rank. All four views default to `0`. For Multi-head LatentMoE, this optional branch joins after the output projection.
+In [Expert Choice](https://niyunsheng.github.io/MoEScope/?type=expert-choice&token=7), **Capacity** sets how many tokens each expert selects across all ranks. E0 and E2 both pick t7, while t0 and t1 get no routed output.
+
+Set **Shared experts** to `1` to run one full-width expert per token on its original rank. The default is `0`. For Multi-head LatentMoE, this optional branch joins after the output projection.
 
 Select an operation to inspect its PyTorch code or download a runnable CPU script. **Copy link** shares your current settings and routes.
 

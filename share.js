@@ -1,10 +1,10 @@
 const MoeShare = (() => {
   'use strict';
-  const {defaultSeed, defaultExperts, expertOptions, headCount, rankOptions, routesFor, validateRoutes} =
+  const {defaultSeed, defaultExperts, defaultCapacity, expertOptions, headCount, rankOptions, routesFor, editorRows, validateEditor} =
     typeof module !== 'undefined' && module.exports ? require('./model.js') : MoeModel;
   const presets=['random','balanced','local','hot'];
   const defaults={type:'standard',shared:0,heads:2,ep:2,hp:2,head:0,backend:'a2a',
-    tokens:4,topk:2,preset:'random',seed:defaultSeed};
+    tokens:4,topk:2,capacity:defaultCapacity,preset:'random',seed:defaultSeed};
   const stageName=key=>key==='restore'?'un-reorder':key;
   const stageKey=name=>name==='un-reorder'?'restore':name;
 
@@ -31,17 +31,19 @@ const MoeShare = (() => {
       if (c.ranks>1 && c.type!=='facet') set('backend',c.backend);
     }
     set('tokens',c.tokensPerRank);
-    set('topk',c.k);
+    const choice=c.type==='expert-choice';
+    set(choice?'capacity':'topk',c.k);
     if (preset==='custom') {
       // One numeric record per changed row. Fragments stay out of HTTP
       // requests, even when many rows across different heads were edited.
       const edits=[];
       for (let h=0;h<headCount(c);h++) {
-        const base=routesFor(c,basePreset,seed,h);
-        const rows=h===head && draft ? draft : tables[h];
-        rows.forEach((row,t)=>{
-          if (row.some(({e,w},j)=>e!==base[t][j].e || w!==base[t][j].w)) {
-            edits.push([h,t,...row.flatMap(({e,w})=>[e,w])].join(','));
+        const base=editorRows(c,routesFor(c,basePreset,seed,h));
+        const rows=h===head && draft ? draft : editorRows(c,tables[h]);
+        const id=choice?'t':'e';
+        rows.forEach((row,i)=>{
+          if (row.some((a,j)=>a[id]!==base[i][j][id] || a.w!==base[i][j].w)) {
+            edits.push([h,i,...row.flatMap(a=>[a[id],a.w])].join(','));
           }
         });
       }
@@ -76,7 +78,7 @@ const MoeShare = (() => {
       const n=Number(raw);
       return /^\d{1,10}$/.test(raw) && n>=min && n<=max?n:fallback;
     }
-    const type=choice('type',['standard','latent','multi-latent','facet'],defaults.type);
+    const type=choice('type',['standard','expert-choice','latent','multi-latent','facet'],defaults.type);
     const multi=type==='multi-latent';
     const allowed=expertOptions(type);
     const experts=allowed.includes(+q.get('experts'))?+q.get('experts'):defaultExperts(type);
@@ -86,7 +88,9 @@ const MoeShare = (() => {
     const ranks=rankOptions(experts,type,heads).includes(requested)?requested:defaults[parallel];
     const hp=multi?ranks:defaults.hp, ep=multi?defaults.ep:ranks;
     const tokensPerRank=number('tokens',1,16,defaults.tokens);
-    const k=Math.min(experts,number('topk',1,4,defaults.topk));
+    const k=type==='expert-choice'
+      ?Math.min(tokensPerRank*ranks,number('capacity',1,4,defaults.capacity))
+      :Math.min(experts,number('topk',1,4,defaults.topk));
     const custom=q.get('preset')==='custom';
     const preset=choice(custom?'base':'preset',presets,defaults.preset);
     const code=stageKey(q.get('code'));
@@ -113,20 +117,21 @@ const MoeShare = (() => {
   // active head's inputs (e.g. 3 and 1) as well as the normalized weights.
   function applyEdits(c,tables,head,fragment) {
     const invalid=()=>{throw new Error('Invalid shared routing.');};
-    if (!fragment.startsWith('#routes=') || fragment.length>8+headCount(c)*c.tokens*256) invalid();
+    const choice=c.type==='expert-choice', count=choice?c.experts:c.tokens;
+    if (!fragment.startsWith('#routes=') || fragment.length>8+headCount(c)*count*256) invalid();
     const rows=fragment.slice(8);
-    const raw=tables.map(table=>table.slice());
+    const raw=tables.map(table=>editorRows(c,table).slice());
     const seen=new Set();
     if (rows) for (const record of rows.split('~')) {
       const parts=record.split(',');
       if (parts.length!==2+2*c.k || parts.some(v=>!/^(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(v))) invalid();
-      const [h,t,...items]=parts.map(Number);
-      const key=h+'-'+t;
-      if (!Number.isInteger(h) || h>=raw.length || !Number.isInteger(t) || t>=c.tokens || seen.has(key)) invalid();
+      const [h,i,...items]=parts.map(Number);
+      const key=h+'-'+i;
+      if (!Number.isInteger(h) || h>=raw.length || !Number.isInteger(i) || i>=count || seen.has(key)) invalid();
       seen.add(key);
-      raw[h][t]=Array.from({length:c.k},(_,j)=>({e:items[2*j],w:items[2*j+1]}));
+      raw[h][i]=Array.from({length:c.k},(_,j)=>({[choice?'t':'e']:items[2*j],w:items[2*j+1]}));
     }
-    return {tables:raw.map(table=>validateRoutes(table,c)),draft:raw[head]};
+    return {tables:raw.map(table=>validateEditor(table,c)),draft:raw[head]};
   }
 
   return {link,read,applyEdits};

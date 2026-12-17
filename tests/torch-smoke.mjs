@@ -10,6 +10,12 @@ import exchange from '../exchange.js';
 const dir=mkdtempSync(join(tmpdir(),'moe-scope-'));
 const cases=[
   // type, backend, ranks, experts, k, preset, optional head count and shared expert count
+  ['expert-choice','a2a',2,8,1,'random'],
+  ['expert-choice','a2a',3,12,2,'hot',2,1], // two source ranks send no tokens
+  ['expert-choice','deepep',2,8,1,'hot'],
+  ['expert-choice','deepep',2,8,3,'random',2,1],
+  ['expert-choice','local',1,4,1,'random'],
+  ['expert-choice','local',1,8,4,'local',2,1],
   ['standard','a2a',2,8,2,'random',2,1],
   ['standard','deepep',2,8,2,'hot',2,1],
   ['standard','local',1,4,1,'hot',2,1],
@@ -54,7 +60,7 @@ try {
     const [bin,...args]=command.split(' ');
     const output=execFileSync(bin,args,{cwd:dir,encoding:'utf8',timeout:60000});
     assert.equal(output.match(/reference passed/g)?.length,ranks,output);
-    console.log('PASS',type,backend,backend==='hp'?`${heads} heads · Head Parallel`:'EP',ranks,'Top-k',k,preset,'shared',shared);
+    console.log('PASS',type,backend,backend==='hp'?`${heads} heads · Head Parallel`:'EP',ranks,type==='expert-choice'?'Capacity':'Top-k',k,preset,'shared',shared);
   }
 } finally {
   rmSync(dir,{recursive:true,force:true});

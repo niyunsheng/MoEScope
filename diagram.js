@@ -35,7 +35,7 @@ const MoeDiagram = (() => {
     const p=rows[0];
     if (kind==='restore' || kind==='sum') {
       const where=p.head==null?`R${p.src}`:`Head ${p.head} · R${p.dst}`;
-      const slot=`t${p.t} Top ${a.j+1}`;
+      const slot=c.type==='expert-choice'?`t${p.t} · E${a.e} pick ${a.pick+1}`:`t${p.t} Top ${a.j+1}`;
       const row=p.sendIndex==null?`E${a.e} row ${a.expertRow}`:`recv[${p.sendIndex}] · E${a.e}`;
       const title=kind==='restore'?`Un-reorder · ${where} · ${row} → ${slot}`:
         `Sum · ${where} · Add the weighted E${a.e} output from ${slot} to t${p.t}`;
@@ -139,7 +139,8 @@ const MoeDiagram = (() => {
     return flow.packets.flatMap(p=>p.branches.map(a=>{
       const name=expertName(a.e);
       const head=p.head==null?'':`Head ${p.head} · `;
-      const title=`Un-reorder · ${head}${tokenName(p.t)} Top ${a.j+1} · ${name}`;
+      const title=flow.choice?`Un-reorder · ${name} pick ${a.pick+1} → t${p.t}`:
+        `Un-reorder · ${head}${tokenName(p.t)} Top ${a.j+1} · ${name}`;
       return `<g class="restore-tag" data-node="restore-${a.id}" transform="translate(${x} ${a.slotY})"
         style="--block:${palette[a.e]}" role="button" tabindex="0" data-token="${p.t}" data-h="${p.head??''}" aria-label="${title}" aria-pressed="false">
         <title>${title}</title>
@@ -173,11 +174,13 @@ const MoeDiagram = (() => {
     const {y,t,src}=token;
     const x=columns[output?8:0], key=(output?'out-':'in-')+t;
     const label=tokenName(t);
+    const missed=token.hits===0;
+    const info=missed?' · No routed expert':flow.choice?` · Selected by ${token.hits} expert${token.hits===1?'':'s'}`:'';
     function cell(cx,node,text,projected=false) {
-      return `<g class="endpoint ${output?'output':'input'}${projected?' projected':''}"
+      return `<g class="endpoint ${output?'output':'input'}${projected?' projected':''}${missed?' unselected':''}"
           data-token="${t}" data-node="${node}" transform="translate(${cx} ${y})"
-          role="button" tabindex="0" aria-label="Trace token ${t} from rank ${src}" aria-pressed="false">
-          <title>Trace ${label} · Rank ${src}</title>
+          role="button" tabindex="0" aria-label="Trace token ${t} from rank ${src}${info}" aria-pressed="false">
+          <title>Trace ${label} · Rank ${src}${info}</title>
           <rect x="-19" y="-12" width="38" height="24" rx="7"/>
           <text y="4">${text}</text>
         </g>`;
@@ -259,14 +262,16 @@ const MoeDiagram = (() => {
       'Experts · Multiply each expert output row by its routing weight before summing.', '× weight');
     const outputStages=y=>[
       button('restore','Un-reorder',flow.slots.undoMid,y,86,['restore'],
+        flow.choice?'Un-reorder · Restore the selected token and expert pairs in token order.':
         'Un-reorder · Undo the expert sort and place each weighted output in its original token and Top-k slot.'),
       button('sum','Sum',flow.slots.sumMid,y,54,['sum'],
+        flow.choice?'Sum · Add the weighted outputs of all experts that selected each token. An empty sum is zero.':
         'Sum · Add the already weighted Top-k outputs for each token'+(flow.hp?' within its head.':'.'))
     ];
     let add='';
     if (flow.shared) {
       operations.set('shared',{kinds:new Set(['shared-in','shared-out']),
-        description:'Shared expert · S0 processes each full-width token once on its original rank, independently of Top-k.'});
+        description:'Shared expert · S0 processes each full-width token once on its original rank, independently of routing.'});
       add=button('add','Add',flow.output+flow.shared.extra/2,31,48,['shared-out','add'],
         'Add · Sum the routed result and S0 output for each token on its original rank.');
     }
@@ -327,6 +332,7 @@ const MoeDiagram = (() => {
     const send=button('dispatch','Dispatch',290,20,84,['reorder','send-split','permute'],
       'Dispatch · Reorder and send each token copy with its routing weight, then group by expert.');
     const back=button('combine','Combine',840,20,84,['unpermute','return-split','restore','sum'],
+      flow.choice?'Combine · Return weighted contributions and sum them by original token.':
       'Combine · Return weighted expert outputs, restore Top-k order and sum the slots on the source rank.');
     const stages=[
       stage('reorder','Reorder',1,68,'Reorder · Sort token copies and their routing weights together by expert ID.'),
@@ -369,7 +375,8 @@ const MoeDiagram = (() => {
       edges.set(edge.id,edge);
     }
     // Local wire density follows the number of assignments in a rank.
-    const density=flow.splits.length ? 2*c.tokens*c.k/c.ranks : c.tokens*c.k;
+    const pairs=(flow.choice?c.experts:c.tokens)*c.k;
+    const density=flow.splits.length ? 2*pairs/c.ranks : pairs;
     const strength=Math.max(.16,Math.min(.62,10/density));
     const splitStrength=Math.min(.92,4.5/c.ranks);
     const headStrength=flow.hp?Math.max(.16,Math.min(.75,7/(flow.heads*c.tokens/c.ranks))):1;
@@ -404,6 +411,7 @@ const MoeDiagram = (() => {
       const selected=new Set(block?.rows || []);
       const matches=a=>(trace?.h==null || trace.h===a.head) && (trace?.t===a.t || trace?.e===a.e);
       const pathTokens=new Set();
+      if (trace?.t!=null) pathTokens.add(trace.t);
       if (trace && (flow.margin || flow.shared)) for(const p of flow.packets) {
         if (block?selected.has(p):p.branches.some(matches)) pathTokens.add(p.t);
       }
@@ -436,7 +444,8 @@ const MoeDiagram = (() => {
       nodes.forEach(node=>{
         const {node:key,token,expert,info}=node.dataset;
         const sameHead=trace?.h==null || +node.dataset.h===trace.h;
-        const matched=ends.has(key) || (expert!=null && sameHead && +expert===trace?.e);
+        const missed=flow.choice && token!=null && +token===trace?.t && flow.tokens[+token].hits===0;
+        const matched=missed || ends.has(key) || (expert!=null && sameHead && +expert===trace?.e);
         node.classList.toggle('matched',matched);
         if (token!=null) node.setAttribute('aria-pressed',sameHead && +token===pinned?.t);
         if (expert!=null) node.setAttribute('aria-pressed',sameHead && +expert===pinned?.e);

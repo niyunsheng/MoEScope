@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const {defaultExperts, expertOptions, topKOptions, rankOptions, routesFor, validateRoutes,
+  const {defaultExperts, defaultCapacity, expertOptions, topKOptions, rankOptions, routesFor, editorRows, validateEditor,
     headCount, headsPerRank, headRank} = MoeModel;
   const {drawDiagram, palette} = MoeDiagram;
 
@@ -17,7 +17,8 @@
   $('preset').value=initial.preset;
   $('edit-weights').checked=initial.weights;
   let seed=initial.seed;
-  let preferredK=initial.k;
+  const initialChoice=initial.type==='expert-choice';
+  let preferredK=initialChoice?2:initial.k, capacity=initialChoice?initial.k:defaultCapacity;
   let basePreset=initial.preset, draft=null;
   const selections={
     ep:{ranks:initial.ep,experts:defaultExperts('standard')},
@@ -37,7 +38,15 @@
     const options=rankOptions(experts,type,heads);
     const ranks=options.includes(selected.ranks)?selected.ranks:hp && selected.ranks>heads?heads:2;
     setOptions('ranks',options,ranks);
-    setOptions('topk',topKOptions(experts),Math.min(preferredK,experts));
+  }
+  function updateSlots() {
+    const choice=$('moe-type').value==='expert-choice';
+    const limit=choice?+$('ranks').value*tokenCount.valueAsNumber:+$('experts').value;
+    setOptions('topk',topKOptions(limit),Math.min(choice?capacity:preferredK,limit));
+    $('topk-label').textContent=choice?'Capacity':'Top-k';
+    $('topk').title=choice?'Tokens selected per expert across all ranks':'Experts selected per token';
+    $('hot-preset').textContent=choice?'Hot tokens':'Hot experts';
+    $('seed').title=choice?'Replay token scores and picks':'Replay the weights and any random expert IDs';
   }
   function readConfig(){
     const ranks=+$('ranks').value,tokensPerRank=+$('tokens-per-rank').value;
@@ -59,9 +68,11 @@
   }
   function configure(){
     if (!tokenCount.reportValidity()) return;
+    updateSlots();
     const next=readConfig();
     const first=!c;
-    const structure=first||['ranks','tokens','experts','k'].some(k=>next[k]!==c[k]);
+    const directionChanged=(c?.type==='expert-choice')!==(next.type==='expert-choice');
+    const structure=first || directionChanged || ['ranks','tokens','experts','k'].some(k=>next[k]!==c[k]);
     const viewChanged=c?.type!==next.type || c?.heads!==next.heads;
     c=next;
     if (structure || viewChanged) {
@@ -83,32 +94,36 @@
     }
     rebuild(first);
   }
-  function routeCell({e,w},t,j) {
-    const weight=draft?.[t][j].w ?? Number(w.toFixed(6));
+  function routeCell(slot,i,j) {
+    const choice=c.type==='expert-choice';
+    const owner=choice?`Expert ${i}`:`Token ${i}`;
+    const weight=draft?.[i][j].w ?? Number(slot.w.toFixed(6));
     return `<td>
-      <input type="number" min="0" max="${c.experts-1}" step="1" value="${e}"
-          data-t="${t}" data-j="${j}" aria-label="Token ${t}, expert ${j+1}">
-      <label class="route-weight">${c.k<4?'w':''}<input type="number" min="0" step="any"
-          value="${weight}" data-weight="${t}-${j}" aria-label="Token ${t}, weight ${j+1}"></label>
+      <input type="number" min="0" max="${(choice?c.tokens:c.experts)-1}" step="1" value="${choice?slot.t:slot.e}"
+          data-t="${i}" data-j="${j}" aria-label="${owner}, ${choice?'token':'expert'} ${j+1}">
+      <label class="route-weight">${c.k<4?'w':''}<input type="number" min="0" ${choice?'max="1"':''} step="any"
+          value="${weight}" data-weight="${i}-${j}" aria-label="${owner}, weight ${j+1}"></label>
     </td>`;
   }
   function editor(inputs=null){
     draft=inputs;
-    $('route-size').textContent=`${c.tokens} × ${c.k}`;
-    const hp=c.type==='multi-latent';
-    const headers=Array.from({length:c.k},(_,j)=>`<th scope="col">Top ${j+1}</th>`).join('');
-    let html=`<table class="routing-table" aria-label="Token × Top-k expert IDs">
-      <thead><tr><th scope="col">Token</th>${headers}</tr></thead>`;
+    const rows=editorRows(c,routes), n=rows.length/c.ranks;
+    const hp=c.type==='multi-latent', choice=c.type==='expert-choice';
+    const name=choice?'Expert':'Token', id=choice?'expert':'token';
+    $('route-size').textContent=`${rows.length} × ${c.k}`;
+    const headers=Array.from({length:c.k},(_,j)=>`<th scope="col">${choice?'Pick':'Top'} ${j+1}</th>`).join('');
+    const label=choice?'Expert × selected token IDs':'Token × Top-k expert IDs';
+    let html=`<table class="routing-table" aria-label="${label}">
+      <thead><tr><th scope="col">${name}</th>${headers}</tr></thead>`;
     for(let r=0;r<c.ranks;r++){
-      const n=c.tokensPerRank;
       html+=`<tbody data-rank="${r}"><tr class="rank-heading">
-        <th colspan="${c.k+1}" scope="rowgroup">${hp?'Source rank':'Rank'} ${r} · ${n} ${n===1?'token':'tokens'}</th>
+        <th colspan="${c.k+1}" scope="rowgroup">${hp?'Source rank':'Rank'} ${r} · ${n} ${id}${n===1?'':'s'}</th>
       </tr>`;
-      for(let t=r*n;t<(r+1)*n;t++){
+      for(let i=r*n;i<(r+1)*n;i++){
         html+=`<tr class="route-row">
-          <th scope="row"><button data-token="${t}" data-h="${hp?head:''}"
-            aria-label="Trace token ${t}" aria-pressed="false">t${t}</button></th>
-          ${routes[t].map((slot,j)=>routeCell(slot,t,j)).join('')}
+          <th scope="row"><button data-${id}="${i}" data-h="${hp?head:''}"
+            aria-label="Trace ${id} ${i}" aria-pressed="false">${choice?'E':'t'}${i}</button></th>
+          ${rows[i].map((slot,j)=>routeCell(slot,i,j)).join('')}
         </tr>`;
       }
       html+='</tbody>';
@@ -116,8 +131,24 @@
     $('route-editor').innerHTML=html+'</table>';
     $('route-editor').classList.toggle('show-weights',$('edit-weights').checked);
     syncEditorColors();
-    $('route-status').textContent=`Expert IDs 0–${c.experts-1} · Edits apply instantly`;
+    const range=choice?`Token IDs 0–${c.tokens-1}`:`Expert IDs 0–${c.experts-1}`;
+    $('route-status').textContent=range+' · Edits apply instantly';
     $('route-status').dataset.state='valid';
+  }
+
+  function tokenCoverage() {
+    const panel=$('token-coverage');
+    panel.hidden=c.type!=='expert-choice';
+    if (panel.hidden) {
+      panel.replaceChildren();
+      return;
+    }
+    const picks=routes.map(({length:n},t)=>
+      `<button data-token="${t}" data-count="${n}" aria-pressed="false"
+        aria-label="Trace token ${t}, selected by ${n} expert${n===1?'':'s'}">
+        t${t}<span>×${n}</span>
+      </button>`);
+    panel.innerHTML=`<p>Experts per token</p><div>${picks.join('')}</div>`;
   }
   $('route-editor').addEventListener('input',applyRoutingEdit);
   $('edit-weights').addEventListener('change',()=>{
@@ -129,16 +160,18 @@
     try{
       const experts=$('route-editor').querySelectorAll('[data-t]');
       const weights=$('route-editor').querySelectorAll('[data-weight]');
-      const proposed=routes.map((row,t)=>row.map((_,j)=>{
-        const i=t*c.k+j;
-        return {e:experts[i].valueAsNumber,w:weights[i].valueAsNumber};
+      const choice=c.type==='expert-choice';
+      const count=choice?c.experts:c.tokens;
+      const proposed=Array.from({length:count},(_,row)=>Array.from({length:c.k},(_,j)=>{
+        const i=row*c.k+j;
+        return {[choice?'t':'e']:experts[i].valueAsNumber,w:weights[i].valueAsNumber};
       }));
-      routes=validateRoutes(proposed,c);
+      routes=validateEditor(proposed,c);
       draft=proposed;
       headRoutes[head]=routes;
       $('preset').value='custom';
       updateHint();
-      $('route-status').textContent='Live routing · Weights normalized per token';
+      $('route-status').textContent=choice?'Live picks · Weights used as entered':'Live routing · Weights normalized per token';
       $('route-status').dataset.state='valid';
     }catch(e){
       $('route-status').textContent=`${e.message} Showing the last valid routing.`;
@@ -148,7 +181,14 @@
     rebuild();
   }
   function updateHint(){
-    const hints={
+    const choice=c.type==='expert-choice';
+    const hints=choice?{
+      random:'Each expert picks its highest-scoring tokens across all ranks.',
+      balanced:'Cyclic token IDs · Seed controls weights.',
+      local:'Prefer tokens on the same rank · Seed controls weights.',
+      hot:'Every expert picks the same tokens.',
+      custom:'Use distinct token IDs within each expert.'
+    }:{
       random:'One seed controls both routes and weights.',
       balanced:'Cyclic expert IDs · Seed controls weights.',
       local:c.type==='multi-latent'?'IDs by source · Seed controls weights.':'Local expert IDs · Seed controls weights.',
@@ -158,7 +198,7 @@
     const preset=$('preset').value;
     $('route-hint').textContent=hints[preset];
     $('random-routes').title=['random','custom'].includes(preset)?
-      'Generate new routes and weights':'Change the seed and weights, keeping expert IDs fixed';
+      'Generate new routes and weights':'Change the seed and weights, keeping IDs fixed';
   }
   function makeTables(existing=[]) {
     return Array.from({length:headCount(c)},(_,h)=>existing[h] ?? routesFor(c,basePreset,seed,h));
@@ -210,7 +250,7 @@
     editor();
     viewInfo();
     showTrace(null);
-    MoeInspector.update({...c,head},headRoutes,diagram,pinned);
+    MoeInspector.update({...c,head,seed},headRoutes,diagram,pinned);
     syncUrl();
   });
   function viewInfo() {
@@ -225,6 +265,10 @@
       'multi-latent':`${perRank} head${perRank===1?'':'s'} per rank`,
       facet:c.ranks===1?'':'Logical collectives · All tokens reach every rank'
     };
+    if (c.type==='expert-choice') {
+      const hits=routes.filter(row=>row.length).length;
+      notes[c.type]=`${c.k} token${c.k===1?'':'s'} per expert · ${hits}/${c.tokens} tokens selected`;
+    }
     if (multiLatent && c.shared) notes[c.type]+=' · Optional shared branch at model width';
     $('view-note').textContent=notes[c.type] || '';
     $('view-note').hidden=!notes[c.type];
@@ -250,7 +294,8 @@
   $('seed').addEventListener('blur',()=>{$('seed').value=seed;});
   function syncEditorColors() {
     $('route-editor').querySelectorAll('[data-t]').forEach(el => {
-      el.style.setProperty('--expert', palette[el.valueAsNumber] || '#94a3b8');
+      const e=c.type==='expert-choice'?+el.dataset.t:el.valueAsNumber;
+      el.style.setProperty('--expert', palette[e] || '#94a3b8');
     });
   }
 
@@ -267,6 +312,7 @@
     }
     if (trace?.t != null) {
       const t = trace.t;
+      if (!routes[t].length) return `t${t} · No routed expert · ${c.shared?'S0 (local) only':'Routed output = 0'}`;
       const shared=c.shared?' + S0 (local)':'';
       if (c.type==='multi-latent') {
         const heads=trace.h==null?headRoutes.keys():[trace.h];
@@ -302,12 +348,19 @@
     const rows=active?(edge?.rows || diagram.details.get(trace?.block)?.rows || []):[];
     const branches=edge?.branch ? [edge.branch] : rows.flatMap(p=>p.branches);
     const matches=(t,e)=>branches.some(a=>(t==null || a.t===t) && a.e===e);
-    $('route-editor').querySelectorAll('.route-row').forEach((row,t)=>{
-      row.classList.toggle('highlight',focusedToken===t || rows.some(p=>p.t===t));
-      row.querySelector('button').setAttribute('aria-pressed',active && pinned?.t===t);
+    const choice=c.type==='expert-choice';
+    $('route-editor').querySelectorAll('.route-row').forEach((row,i)=>{
+      const focused=choice?trace?.e===i:focusedToken===i || rows.some(p=>p.t===i);
+      row.classList.toggle('highlight',focused);
+      row.querySelector('button').setAttribute('aria-pressed',active && (choice?pinned?.e:pinned?.t)===i);
       row.querySelectorAll('[data-t]').forEach((input,j)=>{
-        input.classList.toggle('highlight',active && (focusedToken===t || trace?.e===routes[t][j].e || matches(t,routes[t][j].e)));
+        const t=choice?input.valueAsNumber:i, e=choice?i:routes[i][j].e;
+        input.classList.toggle('highlight',active && (focusedToken===t || trace?.e===e || matches(t,e)));
       });
+    });
+    if (choice) $('token-coverage').querySelectorAll('button').forEach((button,t)=>{
+      button.classList.toggle('highlight',focusedToken===t || rows.some(p=>p.t===t) || routes[t].some(a=>a.e===trace?.e));
+      button.setAttribute('aria-pressed',pinned?.t===t);
     });
     $('trace-info').textContent=traceText();
   }
@@ -333,11 +386,11 @@
     MoeInspector.select(pinned);
     syncUrl();
   }
-  for (const id of ['diagram','diagram-heading','route-editor']) {
+  for (const id of ['diagram','diagram-heading','route-editor','token-coverage']) {
     const root=$(id);
     root.addEventListener('click',event=>{
       const next=targetOf(event);
-      if (next || id!=='route-editor') toggleTrace(next);
+      if (next || id.startsWith('diagram')) toggleTrace(next);
     });
     root.addEventListener('pointermove',event=>{
       if (pinned || event.pointerType!=='mouse') return;
@@ -370,18 +423,22 @@
 
   function rebuild(first=false) {
     viewInfo();
+    tokenCoverage();
     diagram=drawDiagram($('diagram'),$('diagram-heading'),c,c.type==='multi-latent'?headRoutes:routes);
     if ((pinned?.block && !diagram.details.has(pinned.block)) ||
         (pinned?.edge && !diagram.edges.has(pinned.edge)) ||
         (pinned?.operation && !diagram.operations.has(pinned.operation))) pinned=null;
     showTrace(pinned);
-    MoeInspector.update({...c,head},headRoutes,diagram,pinned);
+    MoeInspector.update({...c,head,seed},headRoutes,diagram,pinned);
     if (first && initial.code) MoeInspector.open(initial.code,initial.view);
     syncUrl();
   }
 
   for(const id of ['moe-type','heads','experts']) $(id).addEventListener('change',updateOptions);
-  $('topk').addEventListener('change',()=>{preferredK=+$('topk').value;});
+  $('topk').addEventListener('change',()=>{
+    if (c.type==='expert-choice') capacity=+$('topk').value;
+    else preferredK=+$('topk').value;
+  });
   const tokenCount=$('tokens-per-rank');
   tokenCount.addEventListener('input',()=>{
     if (tokenCount.validity.valid && tokenCount.valueAsNumber!==c.tokensPerRank) configure();
