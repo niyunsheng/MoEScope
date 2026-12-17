@@ -16,35 +16,31 @@ const MoeBuffers = (() => {
       const direction=`R${from} → R${to}`;
       const local=from===to;
 
-      function interactive(id,items) {
+      const describe=({e,rows})=>`E${e} (${rows.map(p=>'t'+p.t).join(', ')})`;
+      function interactive(id,items,description) {
         if (!items.length) return '';
         const {sendIndex,recvIndex}=items[0];
         const [start,end]=reverse?[recvIndex,sendIndex]:[sendIndex,recvIndex];
         const n=items.length;
-        const members=new Map();
-        for (const p of items) {
-          const e=p.branches[0].e;
-          if (!members.has(e)) members.set(e,[]);
-          members.get(e).push(`t${p.t}`);
-        }
-        const groups=[...members].map(([e,tokens])=>`E${e} (${tokens.join(', ')})`);
-        const title=`${reverse?'Combine':'Dispatch'} · ${direction} · ${groups.join(' · ')}`;
+        const title=`${reverse?'Combine':'Dispatch'} · ${direction} · ${description}`;
         const range=`send[${start}:${start+n}] → recv[${end}:${end+n}]`;
         details.set(id,{rows:items,title,range,local});
         return `role="button" data-info="${id}" tabindex="0" aria-label="${title} · ${range}" aria-pressed="false"`;
       }
 
-      const header=`<g class="split-title" ${interactive(key,rows)}>
+      const splitDescription=blocks.filter(b=>b.rows.length).map(describe).join(' · ');
+      const header=`<g class="split-title" ${interactive(key,rows,splitDescription)}>
         <rect x="-37" width="74" height="16" rx="4" fill="transparent"/>
         <text x="-9" y="11.5">${direction}</text>
         <text class="row-count" x="26" y="11.5">${rows.length}</text>
       </g>`;
-      const body=blocks.map(({key,e,rows:items,y,height:h,summary})=>{
+      const body=blocks.map(block=>{
+        const {key,e,rows:items,y,height:h,summary}=block;
         const count=items.length;
         const middle=h/2+3.3;
         const labels=summary || !count ? `<text x="13" y="${middle}">${count?'×'+count:'–'}</text>`
           : items.map((p,j)=>`<text data-row="${p.key}" x="13" y="${(j+.5)*h/count+3.3}">t${p.t}</text>`).join('');
-        const control=interactive(prefix+key,items);
+        const control=interactive(prefix+key,items,describe(block));
         return side=>`<g class="buffer-block${count?'':' empty'}" data-node="${prefix+key}-${side}"
             transform="translate(0 ${y})" style="--block:${palette[e]}" ${control}>
           <rect class="block-fill" x="-33" width="66" height="${h}" rx="3"/>

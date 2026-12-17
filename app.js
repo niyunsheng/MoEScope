@@ -1,6 +1,7 @@
 (() => {
   'use strict';
-  const {expertOptions, topKOptions, rankOptions, routesFor, validateRoutes, headCount, headsPerRank, headRank} = MoeModel;
+  const {defaultExperts, expertOptions, topKOptions, rankOptions, routesFor, validateRoutes,
+    headCount, headsPerRank, headRank} = MoeModel;
   const {drawDiagram, palette} = MoeDiagram;
 
   const $=id=>document.getElementById(id);
@@ -10,6 +11,7 @@
   const initial=MoeShare.read(location.href);
   $('moe-type').value=initial.type;
   $('heads').value=initial.heads;
+  $('shared-experts').value=initial.shared;
   $('tokens-per-rank').value=initial.tokensPerRank;
   $('backend').value=initial.backend;
   $('preset').value=initial.preset;
@@ -18,8 +20,8 @@
   let preferredK=initial.k;
   let basePreset=initial.preset, draft=null;
   const selections={
-    ep:{ranks:initial.ep,experts:8},
-    hp:{ranks:initial.hp,experts:4}
+    ep:{ranks:initial.ep,experts:defaultExperts('standard')},
+    hp:{ranks:initial.hp,experts:defaultExperts('multi-latent')}
   };
   selections[initial.type==='multi-latent'?'hp':'ep'].experts=initial.experts;
   function setOptions(id,values,selected) {
@@ -53,18 +55,16 @@
     $('rank-label').textContent=hp?'Head Parallel':'EP ranks';
     $('local-preset').textContent=hp?'By source rank':'Prefer local';
     return {ranks,heads:+$('heads').value,tokensPerRank,tokens:ranks*tokensPerRank,experts,
-      k:+$('topk').value,backend:backend.value,type};
+      k:+$('topk').value,backend:backend.value,type,shared:+$('shared-experts').value};
   }
   function configure(){
+    if (!tokenCount.reportValidity()) return;
     const next=readConfig();
-    if(!Number.isInteger(next.tokensPerRank)||next.tokensPerRank<1||next.tokensPerRank>16){$('tokens-per-rank').setCustomValidity('Enter an integer from 1 to 16.');$('tokens-per-rank').reportValidity();return;}
-    $('tokens-per-rank').setCustomValidity('');
     const first=!c;
     const structure=first||['ranks','tokens','experts','k'].some(k=>next[k]!==c[k]);
-    const typeChanged=c?.type!==next.type;
-    const changedHeads=c?.heads!==next.heads;
+    const viewChanged=c?.type!==next.type || c?.heads!==next.heads;
     c=next;
-    if (structure || typeChanged || changedHeads) {
+    if (structure || viewChanged) {
       head=first?initial.head:0;
       pinned=first?initial.trace:null;
       trace=null;
@@ -74,7 +74,7 @@
     if (structure) {
       if ($('preset').value==='custom') $('preset').value='random';
       loadPreset(first?initial.edits:null);
-    } else if (typeChanged || changedHeads) {
+    } else if (viewChanged) {
       // Preserve live edits to existing heads when the head count changes.
       if (c.type==='multi-latent') headRoutes=makeTables(headRoutes);
       routes=headRoutes[head];
@@ -83,15 +83,33 @@
     }
     rebuild(first);
   }
+  function routeCell({e,w},t,j) {
+    const weight=draft?.[t][j].w ?? Number(w.toFixed(6));
+    return `<td>
+      <input type="number" min="0" max="${c.experts-1}" step="1" value="${e}"
+          data-t="${t}" data-j="${j}" aria-label="Token ${t}, expert ${j+1}">
+      <label class="route-weight">${c.k<4?'w':''}<input type="number" min="0" step="any"
+          value="${weight}" data-weight="${t}-${j}" aria-label="Token ${t}, weight ${j+1}"></label>
+    </td>`;
+  }
   function editor(inputs=null){
     draft=inputs;
     $('route-size').textContent=`${c.tokens} × ${c.k}`;
-    let html=`<table class="routing-table" aria-label="Token × Top-k expert IDs"><thead><tr><th scope="col">Token</th>${Array.from({length:c.k},(_,j)=>`<th scope="col">Top ${j+1}</th>`).join('')}</tr></thead>`;
+    const hp=c.type==='multi-latent';
+    const headers=Array.from({length:c.k},(_,j)=>`<th scope="col">Top ${j+1}</th>`).join('');
+    let html=`<table class="routing-table" aria-label="Token × Top-k expert IDs">
+      <thead><tr><th scope="col">Token</th>${headers}</tr></thead>`;
     for(let r=0;r<c.ranks;r++){
-      html+=`<tbody data-rank="${r}"><tr class="rank-heading"><th colspan="${c.k+1}" scope="rowgroup">${c.type==='multi-latent'?'Source rank':'Rank'} ${r} · ${c.tokensPerRank} ${c.tokensPerRank===1?'token':'tokens'}</th></tr>`;
-      for(let i=0;i<c.tokensPerRank;i++){
-        const t=r*c.tokensPerRank+i;
-        html+=`<tr class="route-row"><th scope="row"><button data-token="${t}" data-h="${c.type==='multi-latent'?head:''}" aria-label="Trace token ${t}" aria-pressed="false">t${t}</button></th>${routes[t].map((x,j)=>`<td><input type="number" min="0" max="${c.experts-1}" step="1" value="${x.e}" data-t="${t}" data-j="${j}" aria-label="Token ${t}, expert ${j+1}"><label class="route-weight">${c.k<4?'w':''}<input type="number" min="0" step="any" value="${draft?.[t][j].w ?? Number(x.w.toFixed(6))}" data-weight="${t}-${j}" aria-label="Token ${t}, weight ${j+1}"></label></td>`).join('')}</tr>`;
+      const n=c.tokensPerRank;
+      html+=`<tbody data-rank="${r}"><tr class="rank-heading">
+        <th colspan="${c.k+1}" scope="rowgroup">${hp?'Source rank':'Rank'} ${r} · ${n} ${n===1?'token':'tokens'}</th>
+      </tr>`;
+      for(let t=r*n;t<(r+1)*n;t++){
+        html+=`<tr class="route-row">
+          <th scope="row"><button data-token="${t}" data-h="${hp?head:''}"
+            aria-label="Trace token ${t}" aria-pressed="false">t${t}</button></th>
+          ${routes[t].map((slot,j)=>routeCell(slot,t,j)).join('')}
+        </tr>`;
       }
       html+='</tbody>';
     }
@@ -200,13 +218,14 @@
     const multiLatent=c.type==='multi-latent';
     $('head-nav').querySelectorAll('[data-head]').forEach(el=>el.setAttribute('aria-pressed',+el.dataset.head===head));
     const perRank=multiLatent?headsPerRank(c):0;
-    $('expert-label').textContent=multiLatent?'Experts / head':'Experts';
+    $('expert-label').textContent=multiLatent?'Experts / head':'Routed experts';
     const notes={
       latent:c.ranks===1?'Down-project before reorder · Up-project after the sum':
         'Down-project before dispatch · Up-project after combine',
       'multi-latent':`${perRank} head${perRank===1?'':'s'} per rank`,
       facet:c.ranks===1?'':'Logical collectives · All tokens reach every rank'
     };
+    if (multiLatent && c.shared) notes[c.type]+=' · Optional shared branch at model width';
     $('view-note').textContent=notes[c.type] || '';
     $('view-note').hidden=!notes[c.type];
   }
@@ -248,24 +267,27 @@
     }
     if (trace?.t != null) {
       const t = trace.t;
+      const shared=c.shared?' + S0 (local)':'';
       if (c.type==='multi-latent') {
         const heads=trace.h==null?headRoutes.keys():[trace.h];
         const paths=Array.from(heads,h=>{
           const terms=headRoutes[h][t].map(({e,w})=>`${Number(w.toFixed(3))} × E${e}`);
-          return `H${h} on R${MoeModel.headRank(c,h)} → ${terms.join(' + ')}`;
+          return `H${h} on R${headRank(c,h)} → ${terms.join(' + ')}`;
         });
+        if (c.shared) paths.push('After concat + projection → Add S0 (local)');
         return `t${t} from R${Math.floor(t/c.tokensPerRank)} · ${paths.join(' · ')}`;
       }
       const targets = routes[t].map(({e,w}) =>
-        `E${e} (R${Math.floor(e*c.ranks/c.experts)}) × ${Number(w.toFixed(3))}`);
-      return `t${t} · R${Math.floor(t/c.tokensPerRank)} → ${targets.join(' + ')}`;
+        `E${e} (R${Math.floor(e*c.ranks/c.experts)}) × ${Number(w.toFixed(3))}`).join(' + ');
+      const routed=c.type==='latent'?`Up(${targets})`:targets;
+      return `t${t} · R${Math.floor(t/c.tokensPerRank)} → ${routed}${shared}`;
     }
     if (trace?.e != null) {
       const e = trace.e;
       const h=trace.h;
       const table=h==null?routes:headRoutes[h];
       const tokens=table.flatMap((row,t)=>row.some(x=>x.e===e)?[`t${t}`]:[]);
-      const rank=h==null?Math.floor(e*c.ranks/c.experts):MoeModel.headRank(c,h);
+      const rank=h==null?Math.floor(e*c.ranks/c.experts):headRank(c,h);
       return `${h==null?'':'Head '+h+' · '}E${e} · Rank ${rank} · ${tokens.length ? tokens.join(', ') : 'No tokens'}`;
     }
     return 'Select an operation to see its lines and PyTorch code, a line to highlight both ends, or a token to trace its path.';
@@ -303,7 +325,8 @@
     const h=item.dataset.h ? +item.dataset.h : undefined;
     return item.hasAttribute('data-expert') ? {e:+item.dataset.expert,h} : {t:+item.dataset.token,h};
   }
-  const sameTarget=(a,b)=>a?.h===b?.h && a?.e===b?.e && a?.t===b?.t && a?.block===b?.block && a?.edge===b?.edge && a?.operation===b?.operation;
+  const traceKeys=['h','e','t','block','edge','operation'];
+  const sameTarget=(a,b)=>traceKeys.every(key=>a?.[key]===b?.[key]);
   function toggleTrace(next) {
     pinned=sameTarget(pinned,next) ? null : next;
     showTrace(pinned);
@@ -351,8 +374,7 @@
     if ((pinned?.block && !diagram.details.has(pinned.block)) ||
         (pinned?.edge && !diagram.edges.has(pinned.edge)) ||
         (pinned?.operation && !diagram.operations.has(pinned.operation))) pinned=null;
-    trace=pinned;
-    highlight();
+    showTrace(pinned);
     MoeInspector.update({...c,head},headRoutes,diagram,pinned);
     if (first && initial.code) MoeInspector.open(initial.code,initial.view);
     syncUrl();
@@ -362,8 +384,7 @@
   $('topk').addEventListener('change',()=>{preferredK=+$('topk').value;});
   const tokenCount=$('tokens-per-rank');
   tokenCount.addEventListener('input',()=>{
-    tokenCount.setCustomValidity('');
-    if (tokenCount.value && tokenCount.validity.valid && tokenCount.valueAsNumber!==c.tokensPerRank) configure();
+    if (tokenCount.validity.valid && tokenCount.valueAsNumber!==c.tokensPerRank) configure();
   });
   tokenCount.addEventListener('change',()=>{
     if (tokenCount.valueAsNumber!==c.tokensPerRank) configure();
@@ -378,7 +399,7 @@
     rebuild();
   });
   $('code-panel').addEventListener('viewchange',syncUrl);
-  for(const id of ['moe-type','heads','ranks','experts','topk','backend']) {
+  for(const id of ['moe-type','heads','ranks','experts','shared-experts','topk','backend']) {
     $(id).addEventListener('change',configure);
   }
   document.addEventListener('keydown',e=>{

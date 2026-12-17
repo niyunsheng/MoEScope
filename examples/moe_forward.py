@@ -1,4 +1,4 @@
-# MoE Scope | Standard All-to-All | CPU | BF16 | Forward only
+# MoE Scope | All-to-All | CPU | BF16 | Forward only
 # torchrun --master-addr=127.0.0.1 --master-port=29500 --nproc-per-node=2 moe_forward.py
 import torch
 import torch.nn.functional as F

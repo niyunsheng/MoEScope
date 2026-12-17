@@ -11,17 +11,18 @@
     <h1><a href="./">MoE Scope</a></h1>
     <div class="configuration" role="group" aria-label="Model configuration">
       <label class="wide">MoE type<select id="moe-type">
-        <option value="standard">Standard MoE</option>
+        <option value="standard">DeepSeekMoE</option>
         <option value="latent">LatentMoE</option>
         <option value="multi-latent">Multi-head LatentMoE</option>
         <option value="facet">FacetMoE</option>
       </select></label>
-      <label><span id="expert-label">Experts</span><select id="experts"></select></label>
+      <label id="experts-field"><span id="expert-label">Routed experts</span><select id="experts"></select></label>
+      <label id="shared-field" title="Each shared expert processes every full-width token once on its original rank, outside Top-k routing.">Shared experts<select id="shared-experts"><option selected>0</option><option>1</option></select></label>
       <label id="heads-field" hidden>Heads<select id="heads"><option selected>2</option><option>4</option><option>8</option></select></label>
       <label><span id="rank-label">EP ranks</span><select id="ranks"></select></label>
-      <label>Tokens / rank<input id="tokens-per-rank" type="number" min="1" max="16" step="1" value="4"></label>
+      <label>Tokens / rank<input id="tokens-per-rank" type="number" required min="1" max="16" step="1" value="4"></label>
       <label>Top-k<select id="topk"></select></label>
-      <label class="wide" id="backend-field">Backend<select id="backend"><option value="a2a" selected>Standard All-to-All</option><option value="hp" hidden>Head Parallel</option><option value="deepep">DeepEP v2 (expanded)</option><option value="facet" hidden>AllGather / ReduceScatter</option><option value="local" hidden>Local only</option></select></label>
+      <label class="wide" id="backend-field">Backend<select id="backend"><option value="a2a" selected>All-to-All</option><option value="hp" hidden>Head Parallel</option><option value="deepep">DeepEP v2 (expanded)</option><option value="facet" hidden>AllGather / ReduceScatter</option><option value="local" hidden>Local only</option></select></label>
     </div>
     <nav aria-label="Project links">
       <button type="button" id="copy-link" class="project-button" title="Copy a link with the current settings and routing">
@@ -117,7 +118,7 @@
         </section>
       </section>
     </div>
-    <footer id="references"><span>MoE Scope · Interactive teaching model</span><nav><a href="https://github.com/deepseek-ai/DeepEP">DeepEP ↗</a><a href="https://arxiv.org/abs/2601.18089">LatentMoE ↗</a><a href="https://arxiv.org/abs/2602.04870">MH LatentMoE ↗</a><a href="https://arxiv.org/abs/2612.12992">FacetMoE ↗</a></nav></footer>
+    <footer id="references"><span>MoE Scope · Interactive teaching model</span><nav><a href="https://arxiv.org/abs/2401.06066">DeepSeekMoE ↗</a><a href="https://github.com/deepseek-ai/DeepEP">DeepEP ↗</a><a href="https://arxiv.org/abs/2601.18089">LatentMoE ↗</a><a href="https://arxiv.org/abs/2602.04870">MH LatentMoE ↗</a><a href="https://arxiv.org/abs/2612.12992">FacetMoE ↗</a></nav></footer>
   </main>
   <!-- Classic scripts also run when the page is opened directly from disk. -->
   <script src="./model.js"></script>

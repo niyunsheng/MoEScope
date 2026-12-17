@@ -101,3 +101,19 @@ test('Only valid model dimensions, head numbers and traces are accepted',()=>{
   assert.equal(restored.trace.operation,'experts');
   assert.equal(restored.code,null);
 });
+
+test('the shared expert is opt-in for all views and stage links round trip',()=>{
+  assert.equal(share.link({c:{...home,shared:0}},local),local);
+  assert.equal(share.link({c:{...home,shared:1}},local),local+'?shared=1');
+  assert.equal(share.read(local+'?type=standard&shared=1').shared,1);
+  for (const stage of ['shared','add']) for (const type of ['standard','latent','facet','multi-latent']) {
+    const c={...(type==='multi-latent'?multi:home),type,shared:1};
+    const href=share.link({c,pinned:{operation:stage},panel:{stage,view:'stage'}},local);
+    const saved=share.read(href);
+    assert.equal(saved.shared,1);
+    assert.equal(saved.type,type);
+    assert.equal(saved.trace.operation,stage);
+    assert.equal(saved.code,stage);
+  }
+  for (const value of ['-1','1.5','2','invalid']) assert.equal(share.read(local+`?shared=${value}`).shared,0);
+});

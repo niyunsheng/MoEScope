@@ -125,3 +125,26 @@ test('every MoE type applies routing weights only in Experts across all backends
     assert.doesNotMatch(source,/undefined|NaN|^\s*\.\.\.\s*$/m);
   }
 });
+
+test('the shared expert runs once at full width outside routing and head parallelism',()=>{
+  assert.match(build(base).source,/^# MoE Scope \| All-to-All \|/);
+  for (const [type,mode] of [['standard','a2a'],['standard','deepep'],['latent','a2a'],['latent','deepep'],
+    ['multi-latent','hp'],['facet','facet']]) for (const ranks of [1,2]) {
+    const hp=mode==='hp', backend=!hp && ranks===1?'local':mode;
+    const c={...base,type,backend,ranks,heads:4};
+    const plain=build(c);
+    const {source,stages}=build({...c,shared:1});
+    for (const id of ['router','experts','dispatch','combine','head-send','head-return']) {
+      assert.deepEqual(stages.get(id),plain.stages.get(id));
+    }
+    const bank=stages.get('shared').source;
+    assert.match(bank,hp?/shared_id = HEADS \* EXPERTS/:/shared_id = EXPERTS/);
+    assert.equal(source.match(/^shared_out = expert\(inputs, shared_id\)$/gm).length,1);
+    assert.doesNotMatch(bank,/row_weights|WEIGHTS|projected|dist\./);
+    assert.match(stages.get('add').source,/output = \(routed\.float\(\) \+ shared_out\.float\(\)\)\.to\(DTYPE\)/);
+    const routed=hp?'joined @ w_out':type==='latent'?'result @ w_out':'checked_forward(inputs)';
+    assert.ok(source.includes('routed = '+routed));
+    assert.ok(source.indexOf('routed = ')<source.indexOf('output = '));
+    assert.equal(source.match(/def expert\(/g).length,1);
+  }
+});

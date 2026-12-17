@@ -47,6 +47,16 @@ const MoeInspector = (() => {
     const deep=config.backend==='deepep';
     const note=deep?'PyTorch emulates the expanded layout on CPU. No DeepEP kernels run.':'';
     if (view==='full') return note;
+    if (active==='shared') {
+      const n=config.tokensPerRank;
+      return `S0 · ${n} full-width token${n===1?'':'s'} per rank · No Top-k weights or cross-rank transfers`;
+    }
+    if (active==='add') {
+      if (config.type==='multi-latent') return 'Add S0 once per original token after concatenating and projecting all heads.';
+      if (config.backend==='facet') return 'Add S0 on the original rank after ReduceScatter to avoid counting it once per rank.';
+      if (config.type==='latent') return 'Add S0 after the routed result is projected back to model width.';
+      return 'Add the routed and shared outputs for each token on its original rank.';
+    }
     if (active==='head-send' || active==='head-return') {
       const localHeads=MoeModel.headsPerRank(config);
       const n=config.tokensPerRank*localHeads;
@@ -68,8 +78,17 @@ const MoeInspector = (() => {
       const t=focus?.t ?? packet?.t ?? routes.findIndex(row=>row.some(a=>a.e===focus?.e));
       if (t<0 && focus?.e!=null) return `${head}E${focus.e} received no tokens.`;
       const index=t<0?0:t;
-      const terms=routes[index].map(a=>`${Number(a.w.toPrecision(4))} × E${a.e}(t${index})`);
-      return `${head}y${index} = ${terms.join(' + ')}${deep?' · '+note:''}`;
+      const latent=config.type==='latent';
+      const suffix=head?MoeModel.headSuffix(h):'';
+      const input=(latent||head?'z':'t')+index+suffix;
+      const terms=routes[index].map(a=>`${Number(a.w.toPrecision(4))} × E${a.e}(${input})`).join(' + ');
+      if (head) {
+        const add=config.shared?' · Add S0 once after concat + projection.':'';
+        return `${head}y${index}${suffix} = ${terms}${add}`;
+      }
+      const routed=latent?`Up(${terms})`:terms;
+      const shared=config.shared?` + S0(t${index})`:'';
+      return `y${index} = ${routed}${shared}${deep?' · '+note:''}`;
     }
     return note;
   }
@@ -105,6 +124,7 @@ const MoeInspector = (() => {
       return key.startsWith('c')?'return-split':'send-split';
     }
     const kind=diagram.edges.get(trace?.edge)?.kind;
+    if (kind==='shared-in' || kind==='shared-out') return 'shared';
     if (kind==='expert-in' || kind==='expert-out') return 'experts';
     if (config.backend==='facet') return ({dispatch:'gather',combine:'scatter'})[kind] || kind;
     if (kind==='expand') return 'dispatch';

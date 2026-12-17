@@ -13,6 +13,7 @@ const MoeModel = (() => {
   const headRank = (c,head) => Math.floor(head/headsPerRank(c));
   const headSuffix = head => '⁰¹²³⁴⁵⁶⁷'[head];
 
+  const defaultExperts = type => type==='multi-latent' ? 4 : 8;
   const expertOptions = type => type==='multi-latent' ? [2,4] : [4,8,12,16];
   const topKOptions = experts => [1,2,3,4].filter(k=>k<=experts);
 
@@ -115,7 +116,10 @@ const MoeModel = (() => {
     return [...groups.values()];
   }
 
-  return { defaultSeed, headCount, headsPerRank, headRank, headSuffix, expertOptions, topKOptions, rankOptions, routesFor, validateRoutes, assignments, payloads };
+  return {
+    defaultSeed, defaultExperts, expertOptions, topKOptions, rankOptions,
+    headCount, headsPerRank, headRank, headSuffix, routesFor, validateRoutes, assignments, payloads
+  };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = MoeModel;

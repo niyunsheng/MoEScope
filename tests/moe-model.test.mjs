@@ -542,3 +542,50 @@ test('router rejects duplicate experts / invalid weights and normalizes valid ro
   const a=routesFor(base);a[0][0].w=NaN;assert.throws(()=>validateRoutes(a,base),/invalid/);
   const b=routesFor(base);b[0]=[{e:3,w:1},{e:4,w:3}];assert.deepEqual(validateRoutes(b,base)[0].map(x=>x.w),[.25,.75]);
 });
+
+test('one full-width shared expert runs on each original token without changing routed traffic',()=>{
+  for (const [type,backend] of [['standard','a2a'],['latent','deepep'],['facet','facet'],['multi-latent','hp']])
+  for (const ranks of [1,2,4]) {
+    const hp=backend==='hp', heads=hp?4:1;
+    const c={...base,type,backend,ranks,heads,tokens:ranks*4,experts:4};
+    const tables=Array.from({length:heads},(_,h)=>routesFor(c,'random',42,h));
+    const routes=hp?tables:tables[0];
+    const plain=makeFlow(c,routes);
+    assert.equal(plain.shared,null);
+    const config={...c,shared:1};
+    const f=makeFlow(config,routes);
+    assert.equal(f.shared.groups.length,ranks);
+    assert.deepEqual(peerRows(f.packets,ranks),peerRows(plain.packets,ranks));
+    assert.equal(f.experts.length,c.experts*heads);
+    const edges=connections(f);
+    const branch=edges.filter(edge=>edge.tokens || edge.kind==='add');
+    assert.equal(branch.length,2*ranks+c.tokens);
+    assert.ok(branch.every(edge=>!edge.remote && !edge.rows.length));
+    assert.equal(new Set(edges.map(edge=>edge.id)).size,edges.length);
+    const routed=edges.filter(edge=>!branch.includes(edge));
+    assert.deepEqual(routed.map(edge=>edge.id),connections(plain).map(edge=>edge.id));
+    const height=hp?f.rankHeight:f.lane;
+    for (const {rank,y,start,end,tokens} of f.shared.groups) {
+      assert.ok(y>top+rank*height && y+15<start && end<top+(rank+1)*height);
+      assert.equal(tokens.length,c.tokens/ranks);
+      assert.ok(tokens.every(t=>t.src===rank));
+      const [input,output]=branch.filter(edge=>edge.rank===rank);
+      assert.equal(input.to,output.from);
+      assert.equal(input.tokens,tokens);
+      assert.equal(output.tokens,tokens);
+      assert.equal(curveDistanceSquared(input,(input.x1+input.x2)/2,y),0);
+    }
+    for (const {t} of f.tokens) {
+      const link=edges.find(edge=>edge.id===`add-${t}`);
+      assert.equal(link.from,(hp||type==='latent'?'raw-out-':'out-')+t);
+      assert.equal(link.to,`result-${t}`);
+      assert.ok(routed.some(e=>e.to===link.from));
+    }
+    for (const b of f.blocks || []) {
+      assert.ok(b.send>=top+b.src*height+f.shared.band);
+      assert.ok(b.receive>=top+b.dst*height+f.shared.band);
+      assert.ok(b.send+b.height<=top+(b.src+1)*height);
+      assert.ok(b.receive+b.height<=top+(b.dst+1)*height);
+    }
+  }
+});

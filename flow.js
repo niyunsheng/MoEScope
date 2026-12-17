@@ -20,41 +20,46 @@ const MoeFlow = (() => {
     return {left,right,mid:(left+right)/2};
   }
 
-  // Each peer gets one contiguous split, including a zero-length split when
-  // no expert on that rank is selected. Receivers concatenate in source order.
-  function splitBuffers(c, packets) {
-    const localCount = c.experts/c.ranks;
-    const sent = Array(c.ranks).fill(0), received = Array(c.ranks).fill(0);
-    const splits = [];
-    for (let src=0; src<c.ranks; src++) for (let dst=0; dst<c.ranks; dst++) {
-      const rows = packets.filter(p=>p.src===src && p.dst===dst);
-      rows.sort((a,b)=>a.branches[0].e-b.branches[0].e || a.t-b.t);
-      const split = {src,dst,rows};
-      rows.forEach(p=>{
-        p.sendIndex=sent[src]++;
-        p.recvIndex=received[dst]++;
-      });
-      split.key=`${src}-${dst}`;
-      split.blocks = Array.from({length:localCount},(_,i)=>{
-        const e=dst*localCount+i;
-        const key=`${split.key}-${e}`;
-        const items=rows.filter(p=>p.branches[0].e===e);
-        for(const p of items) p.block=key;
-        return {key,e,rows:items};
-      });
-      splits.push(split);
+  // Packets arrive in token order. Bucketing once preserves that order
+  // within every expert or head, including empty destinations.
+  function groupPackets(packets,ranks,count,index) {
+    const groups=Array.from({length:ranks},()=>Array.from({length:count},()=>[]));
+    for (const p of packets) groups[p.src][index(p)].push(p);
+    return groups;
+  }
+
+  function splitBuffers(c,packets) {
+    const localCount=c.experts/c.ranks;
+    const byExpert=groupPackets(packets,c.ranks,c.experts,p=>p.branches[0].e);
+    const received=Array(c.ranks).fill(0), splits=[];
+    for (let src=0;src<c.ranks;src++) {
+      let sent=0;
+      for (let dst=0;dst<c.ranks;dst++) {
+        const key=`${src}-${dst}`;
+        const blocks=Array.from({length:localCount},(_,i)=>{
+          const e=dst*localCount+i, rows=byExpert[src][e];
+          const block=`${key}-${e}`;
+          for (const p of rows) {
+            p.block=block;
+            p.sendIndex=sent++;
+            p.recvIndex=received[dst]++;
+          }
+          return {key:block,e,rows};
+        });
+        splits.push({src,dst,key,blocks,rows:blocks.flatMap(b=>b.rows)});
+      }
     }
     return splits;
   }
 
   // A collapsed block still needs distinct ports for its unlabeled rows.
   const compactLines=n=>Math.max(1,n/3);
-  function positionSplit(split, c, lane) {
+  function positionSplit(split, {ranks,routedHeight}) {
     const {src,dst} = split;
-    const slot = (lane-8)/c.ranks;
+    const slot = (routedHeight-8)/ranks.length;
     split.height = slot-8;
-    split.send = top+src*lane+8+dst*slot;
-    split.receive = top+dst*lane+8+src*slot;
+    split.send = ranks[src].routedTop+8+dst*slot;
+    split.receive = ranks[dst].routedTop+8+src*slot;
     // A peer's segment has the same layout on both sides of the exchange.
     const budget = split.height-20;
     const blocks=split.blocks;
@@ -84,8 +89,8 @@ const MoeFlow = (() => {
 
   // The permutation joins each expert's rows from all sources. Keep expert
   // cells fixed and let adjacent batches share free vertical space.
-  function positionBatches(experts, rank, lane) {
-    const first=top+rank*lane+10, bottom=first+lane-20;
+  function positionBatches(experts, startY, height) {
+    const first=startY+10, bottom=startY+height-10;
     const space=bottom-first-5*(experts.length-1);
     let lines=experts.reduce((n,e)=>n+Math.max(1,e.members.length),0);
     for(const expert of [...experts].sort((a,b)=>b.members.length-a.members.length)){
@@ -113,7 +118,7 @@ const MoeFlow = (() => {
 
   // Reserve space in the expert rank for both junctions and through lines.
   // A line to a single expert stays one clickable curve, clear of other tokens.
-  function positionJunctions(packets,rank,lane) {
+  function positionJunctions(packets,{rank,routedTop},height) {
     const incoming=packets.filter(p=>p.dst===rank);
     if (!incoming.length) return;
     const slots=incoming.map(p=>{
@@ -121,10 +126,10 @@ const MoeFlow = (() => {
       return {p,mean,height:p.branches.length>1?28:12};
     }).sort((a,b)=>a.mean-b.mean || a.p.t-b.p.t);
     const total=slots.reduce((sum,s)=>sum+s.height,0);
-    const scale=Math.min(1,(lane-20)/total);
+    const scale=Math.min(1,(height-20)/total);
     const compact=28*scale<21;
-    let cursor=top+rank*lane+10;
-    let slack=Math.max(0,lane-20-total*scale);
+    let cursor=routedTop+10;
+    let slack=Math.max(0,height-20-total*scale);
     for(const {p,mean,height} of slots){
       const h=height*scale;
       const extra=Math.min(slack,Math.max(0,mean-cursor-h/2));
@@ -156,35 +161,61 @@ const MoeFlow = (() => {
   // grouped into equal blocks of N sub-tokens on both exchanges.
   const headX={input:82,split:186,received:312,slots:734,summed:834,returned:944,output:1036,half:29};
 
+  // One full-width token layout per rank, independent of routing and head count.
+  // S0 sits above the routed rows and never enters their communication buffers.
+  function rankLayout(c,routedHeight) {
+    const hp=c.type==='multi-latent', margin=c.type==='latent'?92:0;
+    const band=c.shared===1?46:0, rankHeight=routedHeight+band;
+    const n=c.tokens/c.ranks;
+    const ranks=Array.from({length:c.ranks},(_,rank)=>{
+      const y=top+rank*rankHeight, routedTop=y+band;
+      return {rank,y,routedTop,mid:routedTop+routedHeight/2};
+    });
+    const tokens=Array.from({length:c.tokens},(_,t)=>{
+      const src=Math.floor(t/n);
+      return {t,src,y:ranks[src].routedTop+10+center(t%n,n)*(routedHeight-20)};
+    });
+    const input=hp?headX.input:columns[0]-margin, output=hp?headX.output:columns[8]+margin;
+    const prefix=hp||margin?'raw-':'';
+    let shared=null;
+    if (band) {
+      const groups=ranks.map(({rank,y})=>{
+        const local=tokens.slice(rank*n,(rank+1)*n);
+        return {rank,y:y+band/2+1,start:local[0].y-17,end:local.at(-1).y+17,tokens:local};
+      });
+      shared={groups,band,extra:64,half:72};
+    }
+    const width=WIDTH+2*margin+(shared?.extra||0);
+    return {ranks,rankHeight,routedHeight,tokens,shared,input,output,prefix,margin,width,height:top+c.ranks*rankHeight+6};
+  }
+
   function makeHeadFlow(c,packets) {
     const heads=headCount(c), localHeads=headsPerRank(c);
     const n=c.tokens/c.ranks, localOnly=c.ranks===1;
     // Leave room for every source block's header, even at one token per rank.
     const lane=Math.max(40*c.experts+20,c.ranks*(32+Math.max(22,17*c.k)*n));
-    const rankHeight=lane*localHeads;
-    const tokens=Array.from({length:c.tokens},(_,t)=>{
-      const src=Math.floor(t/n);
-      return {t,src,y:top+src*rankHeight+10+center(t%n,n)*(rankHeight-20)};
-    });
+    const layout=rankLayout(c,lane*localHeads);
+    const headTops=layout.ranks.flatMap(({routedTop})=>
+      Array.from({length:localHeads},(_,i)=>routedTop+i*lane));
     const experts=Array.from({length:heads*c.experts},(_,index)=>{
       const head=Math.floor(index/c.experts), e=index%c.experts;
       return {e,head,key:head+'-'+e,rank:headRank(c,head),members:[],
-        y:top+head*lane+22+center(e,c.experts)*(lane-32)};
+        y:headTops[head]+22+center(e,c.experts)*(lane-32)};
     });
     for(const p of packets) {
-      p.source=tokens[p.t].y;
+      p.source=layout.tokens[p.t].y;
       for(const a of p.branches) experts[p.head*c.experts+a.e].members.push(a);
     }
     for(let h=0;h<heads;h++) {
-      positionBatches(experts.slice(h*c.experts,(h+1)*c.experts),h,lane);
+      positionBatches(experts.slice(h*c.experts,(h+1)*c.experts),headTops[h],lane);
     }
 
-    const blocks=[];
+    const blocks=[], byHead=groupPackets(packets,c.ranks,heads,p=>p.head);
     const stride=lane/c.ranks, height=stride-10;
     for(let src=0;src<c.ranks;src++) for(let h=0;h<heads;h++) {
-      const send=top+(src*heads+h)*stride+5;
-      const receive=top+(h*c.ranks+src)*stride+5;
-      const rows=packets.filter(p=>p.src===src && p.head===h);
+      const send=layout.ranks[src].routedTop+h*stride+5;
+      const receive=headTops[h]+src*stride+5;
+      const rows=byHead[src][h];
       const key=src+'-'+h;
       rows.forEach((p,i)=>{
         const offset=18+center(i,n)*(height-21);
@@ -195,8 +226,7 @@ const MoeFlow = (() => {
       blocks.push({key,src,head:h,dst:headRank(c,h),rows,send,receive,height});
     }
     const slots=slotLayout(gap(5).left,headX.summed-headX.half,headX.slots);
-    return {hp:true,localOnly,heads,localHeads,blocks,packets,tokens,experts,lane,rankHeight,slots,perHead:c.experts,
-      splits:[],margin:0,height:top+heads*lane+6};
+    return {...layout,hp:true,localOnly,heads,localHeads,headTops,blocks,packets,experts,lane,slots,perHead:c.experts,splits:[]};
   }
 
   function headConnections(flow,connect) {
@@ -226,51 +256,65 @@ const MoeFlow = (() => {
     }
   }
 
+  function sharedConnections({input,output,prefix,shared},edges) {
+    const {extra,groups,half}=shared;
+    for (const {rank,y,start,tokens} of groups) {
+      const batch={rank,rows:[],remote:false,tokens};
+      edges.push({...batch,id:`shared-in-${rank}`,kind:'shared-in',
+        from:`shared-input-${rank}`,to:`shared-${rank}`,
+        x1:input,y1:start,x2:expertX-half,y2:y});
+      edges.push({...batch,id:`shared-out-${rank}`,kind:'shared-out',
+        from:`shared-${rank}`,to:`shared-add-${rank}`,
+        x1:expertX+half,y1:y,x2:output,y2:start});
+      for (const {t,y:cy} of tokens) {
+        edges.push({id:`add-${t}`,kind:'add',t,rows:[],remote:false,
+          from:prefix+'out-'+t,to:`result-${t}`,
+          x1:output+19,y1:cy,x2:output+extra-19,y2:cy});
+      }
+    }
+  }
+
   function makeFlow(c, routes) {
-    const branches = assignments(c, routes);
-    const packets = payloads(c, branches);
+    const packets=payloads(c,assignments(c,routes));
     if (c.type==='multi-latent') return makeHeadFlow(c,packets);
     const localOnly=c.ranks===1;
     const deep=!localOnly && c.backend==='deepep', facet=!localOnly && c.backend==='facet';
     const packed=!localOnly && !deep && !facet;
-    const margin=c.type==='latent' ? 92 : 0;
     const localCount = c.experts / c.ranks;
     const perRank = c.tokens / c.ranks;
     // With two or more experts per rank, even every token can fan out on
     // the same rank. Allow 8px per compact junction and a small gutter.
     const junctionSpace=facet || (localCount>1 && c.k>1) ? c.tokens*10 : 0;
-    const lane = 20 + Math.max(108, localCount * 60, perRank * 30, perRank * c.k * 21,
-                               c.experts*16 + c.ranks*28, junctionSpace);
-    const y = (rank, i, count) => top + rank * lane + 10 + center(i, count) * (lane - 20);
-    const tokens = routes.map((_, t) => ({
-      t, src: Math.floor(t / perRank), y: y(Math.floor(t / perRank), t % perRank, perRank)
-    }));
+    const space=Math.max(108,localCount*60,perRank*30,perRank*c.k*21,c.experts*16+c.ranks*28,junctionSpace);
+    const layout=rankLayout(c,space+20);
+    const y=(rank,i,count)=>layout.ranks[rank].routedTop+10+center(i,count)*space;
     const experts = Array.from({length: c.experts}, (_, e) => ({
       e, rank: Math.floor(e / localCount), members: [],
       y: y(Math.floor(e / localCount), e % localCount, localCount)
     }));
-    // Only standard All-to-All exposes the packed send and receive buffers.
+    // Only All-to-All exposes the packed send and receive buffers.
     const slots=packed?slotLayout(gap(7).left,gap(8).right,columns[7])
       :localOnly?slotLayout(gap(5).left,gap(8).right):null;
     const splits=packed ? splitBuffers(c,packets) : [];
-    for(const split of splits) positionSplit(split,c,lane);
+    for(const split of splits) positionSplit(split,layout);
     for (const p of packets) {
-      p.source=tokens[p.t].y;
-      if (slots) positionSlots(p,c.k,p.source,(lane-20)/perRank);
+      p.source=layout.tokens[p.t].y;
+      if (slots) positionSlots(p,c.k,p.source,space/perRank);
       for(const a of p.branches) experts[a.e].members.push(a);
     }
-    const shared=deep && packets.some(p=>p.branches.length>1);
-    for (let r = 0; r < c.ranks; r++) {
-      positionBatches(experts.filter(e=>e.rank===r),r,lane);
-      if (shared) positionJunctions(packets,r,lane);
+    const fanOut=deep && packets.some(p=>p.branches.length>1);
+    for (const row of layout.ranks) {
+      const r=row.rank;
+      positionBatches(experts.slice(r*localCount,(r+1)*localCount),row.routedTop,layout.routedHeight);
+      if (fanOut) positionJunctions(packets,row,layout.routedHeight);
       if (facet) {
-        const compact=(lane-20)/c.tokens<21;
+        const compact=space/c.tokens<21;
         for(const p of packets) if (p.dst===r) {
           p.junction={y:y(r,p.t,c.tokens),compact,half:compact?4:20};
         }
       }
     }
-    return {tokens, packets, splits, slots, experts, localOnly, deep, facet, margin, lane, height:top + lane * c.ranks + 6};
+    return {...layout,packets,splits,slots,experts,localOnly,deep,facet,lane:layout.rankHeight};
   }
 
   // Each connection knows both its endpoints and its logical rows. Several
@@ -290,6 +334,7 @@ const MoeFlow = (() => {
       }
       edges.push(edge);
     }
+    if (flow.shared) sharedConnections(flow,edges);
     if (flow.hp) {
       headConnections(flow,connect);
       return edges;
@@ -298,9 +343,9 @@ const MoeFlow = (() => {
       const {t,y}=token;
       const left=columns[0], right=columns[8], half=halfWidths[0];
       const before={id:`project-${t}`,kind:'project',from:`raw-in-${t}`,to:`in-${t}`,
-        x1:left-flow.margin+half,x2:left-half};
+        x1:flow.input+half,x2:left-half};
       const after={id:`reconstruct-${t}`,kind:'reconstruct',from:`out-${t}`,to:`raw-out-${t}`,
-        x1:right+half,x2:right+flow.margin-half};
+        x1:right+half,x2:flow.output-half};
       for(const segment of [before,after]) {
         edges.push({...segment,t,y1:y,y2:y,remote:false,rows:[]});
       }
@@ -361,6 +406,12 @@ const MoeFlow = (() => {
   function curveDistanceSquared(edge,x,y) {
     if (edge.segments) return Math.min(...edge.segments.map(s=>curveDistanceSquared(s,x,y)));
     const {x1,y1,x2,y2}=edge;
+    // Shared branches can cross the routed curves along their horizontal leg.
+    if (edge.tokens) {
+      const input=edge.kind==='shared-in';
+      const dx=x-(input?x1:x2), dy=y-(input?y2:y1);
+      return Math.min(dx*dx,dy*dy);
+    }
     let min=Infinity, px=x1, py=y1;
     for(let i=1;i<=64;i++) {
       const t=i/64;

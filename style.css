@@ -175,19 +175,38 @@ footer nav { display: flex; gap: 12px; flex-wrap: wrap; }
 [data-operation].matched text { fill: #1558a6; font-weight: 650; }
 [data-operation][aria-pressed=true] .op-hit { fill: #2268b9; }
 [data-operation][aria-pressed=true] text { fill: white; }
+.shared-frame { fill: #ebf7f4; stroke: #b9ded5; pointer-events: none; }
+.shared-bank { font-weight: 600; font-size: 11.5px; fill: #165e54; }
+:is(.shared-bank,.shared-plus) .op-hit { fill: #e4f5ef; stroke: #72b9a9; }
+.shared-bank .shared-chip { fill: #127662; }
+#diagram .shared-bank .shared-id { font: 600 11px ui-monospace, monospace; fill: white; }
+.shared-plus path { stroke: #137965; stroke-width: 2; stroke-linecap: round; }
+:is(.shared-plus,.shared-bank):is(.matched,:hover,:focus-visible) .op-hit,
+.shared-frame.matched { fill: #ccede5; stroke: #12806c; stroke-width: 1.4; }
+.shared-bank.matched text:not(.shared-id) { fill: #105848; }
+:is(.shared-bank,.shared-plus)[aria-pressed=true] .op-hit { fill: #106956; stroke: #106956; }
+.shared-bank[aria-pressed=true] .shared-chip { fill: #054c40; }
+.shared-bank[aria-pressed=true] text:not(.shared-id) { fill: white; }
+.shared-plus[aria-pressed=true] path { stroke: white; }
+.tracing :is(.shared-frame,.shared-bank,.shared-plus):not(.matched) { opacity: .3; }
 .edge { fill: none; cursor: pointer; outline: none; }
 .edge-hit { pointer-events: stroke; stroke: transparent; stroke-width: 11; }
 .edge-line, .edge polyline {
   pointer-events: none;
-  stroke: var(--wire);
+  stroke: var(--wire, #326cad);
   stroke-linejoin: round;
   stroke-linecap: round;
   stroke-width: 1.55;
   opacity: var(--strength);
 }
 .edge.remote .edge-line { stroke-dasharray: 4 4; }
+.head-link { --wire: var(--head); }
 .head-link .edge-line { opacity: var(--head-strength); }
-.edge.shared .edge-line { stroke-width: 2.1; opacity: min(.93, calc(var(--strength) * 1.6)); }
+.shared-link { --wire: #158071; }
+.shared-link :is(.edge-line,polyline) { opacity: .78; }
+.split-link { --wire: #92a6bf; }
+.split-link.remote { --wire: #5089c7; }
+.payload-link .edge-line { stroke-width: 2.1; opacity: min(.93, calc(var(--strength) * 1.6)); }
 .split-link .edge-line, .split-link polyline { opacity: var(--split-strength); stroke-width: 1.7; }
 .tracing .edge:not(.matched) :is(.edge-line,polyline) { opacity: .095; }
 .edge.matched :is(.edge-line,polyline), .edge:focus-visible .edge-line {
@@ -269,16 +288,22 @@ footer nav { display: flex; gap: 12px; flex-wrap: wrap; }
 @media(max-width:1240px) {
   .explorer-layout { grid-template-columns: 260px minmax(0,1fr); }
 }
-@media(max-width:1440px) {
+@media(max-width:1550px) {
   .topbar { gap: 14px; }
   .configuration { gap: 10px; padding-left: 14px; }
 }
-@media(max-width:1280px) {
+@media(max-width:1480px) {
+  .topbar { gap: 11px; }
+  .configuration { gap: 9px; padding-left: 10px; }
+  .configuration label { gap: 4px; }
+  .configuration select, .configuration input[type=number] { width: 46px; }
+}
+@media(max-width:1415px) {
   .topbar { flex-wrap: wrap; gap: 10px; }
   .configuration { order: 2; flex-basis: 100%; padding-left: 0; border: 0; }
   .diagram-scroll { max-height: max(440px, calc(100dvh - 214px)); }
 }
-@media(max-width:1010px) {
+@media(max-width:1120px) {
   .configuration { flex-wrap: wrap; gap: 8px 12px; }
   .configuration label { flex-direction: column; align-items: start; gap: 3px; font-size: 11px; }
   .configuration input[type=number] { width: 70px; }
@@ -301,11 +326,12 @@ footer nav { display: flex; gap: 12px; flex-wrap: wrap; }
   footer nav { margin-top: 10px; }
 }
 @media(max-width:475px) {
-  .configuration { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-  .configuration .wide { grid-column: span 2; grid-row: 1; }
+  .configuration { display: grid; grid-template-columns: repeat(6, minmax(0,1fr)); gap: 8px; }
+  .configuration label { grid-column: span 2; }
+  .configuration :is(.wide, #experts-field, #shared-field) { grid-column: span 3; }
+  .configuration .wide { grid-row: 1; }
   .configuration #expert-label { font-size: 10px; }
-  .configuration:has(#heads-field:not([hidden])) label:has(#ranks) { grid-row: 1; grid-column: 3 / 5; }
-  .configuration:has(#heads-field:not([hidden])) #expert-label { font-size: clamp(8px, 2.4vw, 10px); }
+  .configuration:has(#heads-field:not([hidden])) label:has(#ranks) { grid-row: 1; grid-column: 4 / 7; }
   .configuration .wide select, .configuration select, .configuration input[type=number] { width: 100%; min-width: 0; }
   .configuration label { min-width: 0; }
   .configuration #moe-type, .configuration #backend { font-size: clamp(9px, 2.9vw, 11px); }

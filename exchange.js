@@ -22,10 +22,8 @@ const MoeExchange = (() => {
 
   // A rank starts with full tokens. After the first transpose it owns
   // complete heads, including every expert and every token for those heads.
-  function headParallel(add,local) {
-    add(null,null,`torch.manual_seed(7)
-inputs = torch.randn(HEAD_PARALLEL, N, WIDTH).to(DTYPE)[rank]
-w_in = (torch.randn(WIDTH, WIDTH) / WIDTH**0.5).to(DTYPE)
+  function headParallel(add,local,target) {
+    add(null,null,`w_in = (torch.randn(WIDTH, WIDTH) / WIDTH**0.5).to(DTYPE)
 w_out = (torch.randn(WIDTH, WIDTH) / WIDTH**0.5).to(DTYPE)`);
     add('project','Project + split',`# [local tokens, heads, head width]
 projected = (inputs @ w_in).view(N, HEADS, HEAD_DIM)
@@ -56,7 +54,7 @@ dist.all_to_all_single(returned, outgoing)`);
     }
     add('reconstruct','Concat + projection',`# Join heads in their original order on the source rank.
 joined = returned.transpose(0, 1).reshape(N, WIDTH)
-output = joined @ w_out`);
+${target} = joined @ w_out`);
     add(null,null,`# Verify the returned heads against direct, per-token local evaluation.
 ref = torch.zeros_like(projected, dtype=torch.float32)
 for t in range(N):
@@ -73,12 +71,14 @@ torch.testing.assert_close(joined, ref.to(DTYPE).reshape(N, WIDTH), rtol=0.01, a
     const {ranks,experts,k,type}=c;
     const local=ranks===1;
     const multiLatent=type==='multi-latent';
+    const shared=c.shared===1;
     const deep=!multiLatent && !local && c.backend==='deepep';
     const facet=!multiLatent && !local && c.backend==='facet';
     const numHeads=headCount(c);
     if (multiLatent) headsPerRank(c);
     const heads=headRoutes.slice(0,numHeads);
     if (heads.length!==numHeads) throw new Error("Missing head routes.");
+    const parallel=multiLatent?'HEAD_PARALLEL':'EP';
     const filename='moe_forward.py';
     const command=local?`python ${filename}`:
       `torchrun --master-addr=127.0.0.1 --master-port=29500 --nproc-per-node=${ranks} ${filename}`;
@@ -92,13 +92,13 @@ torch.testing.assert_close(joined, ref.to(DTYPE).reshape(N, WIDTH), rtol=0.01, a
     // All-to-All and DeepEP round expert rows before the return path.
     const bf16Combine=!local && !facet && !multiLatent;
     const mode = multiLatent?'Head Parallel':local?'Local only':deep?'DeepEP expanded layout in PyTorch (no DeepEP kernels)':
-      facet?'AllGather / ReduceScatter':'Standard All-to-All';
+      facet?'AllGather / ReduceScatter':'All-to-All';
     add(null,null,`# MoE Scope | ${mode} | CPU | BF16 | Forward only
 # ${command}
 import torch
 import torch.nn.functional as F${local?'':'\nimport torch.distributed as dist'}
 
-${multiLatent?'HEAD_PARALLEL':'EP'}, EXPERTS, N, K = ${ranks}, ${experts}, ${c.tokens/ranks}, ${k}  # N tokens per rank
+${parallel}, EXPERTS, N, K = ${ranks}, ${experts}, ${c.tokens/ranks}, ${k}  # N tokens per rank
 ${multiLatent?`WIDTH = 16  # Small example model width
 HEADS = ${numHeads}
 HEAD_DIM = WIDTH // HEADS
@@ -108,15 +108,15 @@ DTYPE = torch.bfloat16
 torch.set_num_threads(1)
 ${local?'rank = 0':`dist.init_process_group("gloo")
 rank = dist.get_rank()
-if dist.get_world_size() != ${multiLatent?'HEAD_PARALLEL':'EP'}:
-    raise RuntimeError(f"Launch with {${multiLatent?'HEAD_PARALLEL':'EP'}} processes")`}`);
+if dist.get_world_size() != ${parallel}:
+    raise RuntimeError(f"Launch with {${parallel}} processes")`}`);
     add('router','Router',`# [head, source rank, token, Top-k slot], copied from the editor
 ${table('EXPERT_IDS',heads,c,'e','long')}
 ${table('WEIGHTS',heads,c,'w','float32')}
 # Each token's weights already sum to one.
 torch.testing.assert_close(WEIGHTS.sum(-1), torch.ones_like(WEIGHTS[..., 0]))`);
 
-    const expert=`def expert(rows, e${multiLatent?', head':''}):
+    const expert=`def expert(rows, e${multiLatent?', head=0':''}):
     # Recreate the same small SwiGLU weights for each ${multiLatent?'(head, expert) pair':'global expert ID'}.
     seed = 100 + e${multiLatent?' + head * EXPERTS':''}
     gen = torch.Generator().manual_seed(seed)
@@ -212,8 +212,6 @@ expert_y = torch.cat([
 ])
 # Apply each routing weight once ${multiLatent?'on the head rank, before restoring token order.':'on the expert rank, before combine.'}
 weighted = (expert_y.float() * row_weights[:, None])${bf16Combine?'.to(DTYPE)':''}`);
-    // The helper is defined once above moe() in the downloadable script.
-    stages.get('experts').source+=`\n\n# Helper defined above moe() in the full script\n${expert}`;
 
     if (deep) {
       stage('combine','DeepEP combine · PyTorch reference',`# The expert rows are already weighted. Send one partial sum per token.
@@ -252,9 +250,7 @@ restored = ${remote?'returned':'weighted'}[order.argsort()].view(${shape})`);
       stage('sum',prefix+'Sum',`# The expert outputs are already weighted. Sum the Top-k slots in FP32.
 return restored.float().sum(dim=1).to(DTYPE)`);
     }
-    if (multiLatent) {
-      headParallel(add,local);
-    } else {
+    if (!multiLatent) {
       add(null,null,`def checked_forward(x):
     ids = EXPERT_IDS[0, rank]
     weights = WEIGHTS[0, rank]
@@ -268,24 +264,44 @@ return restored.float().sum(dim=1).to(DTYPE)`);
             contribution = weights[t, j] * value.float()
             ref[t] += contribution${bf16Combine?'.to(DTYPE).float()  # BF16 combine input':''}
     ${deep?'# DeepEP also rounds each rank-local partial sum to BF16.\n    ':''}torch.testing.assert_close(y, ref.to(DTYPE), rtol=${deep?'0.02, atol=0.02':'0.01, atol=0.002'})
-    return y
-
-torch.manual_seed(7)
-inputs = torch.randn(EP, N, WIDTH).to(DTYPE)[rank]`);
-      if (type==='latent') {
-        add('project','Down-projection',`inner = WIDTH // 2
+    return y`);
+    }
+    add(null,null,`torch.manual_seed(7)
+inputs = torch.randn(${parallel}, N, WIDTH).to(DTYPE)[rank]`);
+    const target=shared?'routed':'output';
+    if (shared) {
+      add('shared','Shared expert',`# Use the same weights on every rank, after all routed expert IDs.
+# Process each original token once, at full model width.
+shared_id = ${multiLatent?'HEADS * EXPERTS':'EXPERTS'}
+shared_out = expert(inputs, shared_id)`);
+    }
+    if (multiLatent) {
+      headParallel(add,local,target);
+    } else if (type==='latent') {
+      add('project','Down-projection',`inner = WIDTH // 2
 w_in = (torch.randn(WIDTH, inner) / WIDTH**0.5).to(DTYPE)
 projected = inputs @ w_in`);
-        add(null,null,'result = checked_forward(projected)');
-        add('reconstruct','Up-projection',`w_out = (torch.randn(inner, WIDTH) / inner**0.5).to(DTYPE)
-output = result @ w_out`);
-      } else {
-        add(null,null,'output = checked_forward(inputs)');
-      }
+      add(null,null,'result = checked_forward(projected)');
+      add('reconstruct','Up-projection',`w_out = (torch.randn(inner, WIDTH) / inner**0.5).to(DTYPE)
+${target} = result @ w_out`);
+    } else {
+      add(null,null,`${target} = checked_forward(inputs)`);
+    }
+    if (shared) {
+      add('add','Add',`# Add both branches at model width on the original rank.
+output = (routed.float() + shared_out.float()).to(DTYPE)`);
+      add(null,null,`# Check the shared branch with independent per-token calls.
+ref_shared = torch.cat([expert(inputs[t:t + 1], shared_id) for t in range(N)])
+ref_output = (routed.float() + ref_shared.float()).to(DTYPE)
+torch.testing.assert_close(output, ref_output, rtol=0.01, atol=0.002)`);
     }
     add(null,null,`assert output.shape == inputs.shape and torch.isfinite(output).all()
 print(f"R{rank} | {N} tokens | Top-{K} | reference passed | y[0, :4] = {output[0, :4].tolist()}")${local?'':'\ndist.destroy_process_group()'}`);
 
+    // Show the helper with each excerpt, but define it only once in the script.
+    for (const id of ['experts','shared']) {
+      if (stages.has(id)) stages.get(id).source+=`\n\n# Helper defined above moe() in the full script\n${expert}`;
+    }
     function group(id,title,children) {
       const source=children.map(key=>{
         const step=stages.get(key);

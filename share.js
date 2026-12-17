@@ -1,11 +1,10 @@
 const MoeShare = (() => {
   'use strict';
-  const {defaultSeed, expertOptions, headCount, rankOptions, routesFor, validateRoutes} =
+  const {defaultSeed, defaultExperts, expertOptions, headCount, rankOptions, routesFor, validateRoutes} =
     typeof module !== 'undefined' && module.exports ? require('./model.js') : MoeModel;
   const presets=['random','balanced','local','hot'];
-  const defaults={type:'standard',heads:2,ep:2,hp:2,head:0,backend:'a2a',
+  const defaults={type:'standard',shared:0,heads:2,ep:2,hp:2,head:0,backend:'a2a',
     tokens:4,topk:2,preset:'random',seed:defaultSeed};
-  const defaultExperts=type=>type==='multi-latent'?4:8;
   const stageName=key=>key==='restore'?'un-reorder':key;
   const stageKey=name=>name==='un-reorder'?'restore':name;
 
@@ -22,6 +21,7 @@ const MoeShare = (() => {
     }
     set('type',c.type);
     set('experts',c.experts,defaultExperts(c.type));
+    set('shared',c.shared);
     if (c.type==='multi-latent') {
       set('heads',c.heads);
       set('hp',c.ranks);
@@ -102,7 +102,8 @@ const MoeShare = (() => {
     else if (q.get('block')) trace={block:q.get('block')};
     else if (t!=null) trace={t,h};
     else if (e!=null && (!multi || h!=null)) trace={e,h};
-    return {type,experts,heads,ep,hp,head:multi?number('head',0,heads-1,defaults.head):defaults.head,
+    const shared=number('shared',0,1,defaults.shared);
+    return {type,experts,shared,heads,ep,hp,head:multi?number('head',0,heads-1,defaults.head):defaults.head,
       tokensPerRank,k,backend:choice('backend',['a2a','deepep'],defaults.backend),
       seed:number('seed',0,0xffffffff,defaults.seed),preset,weights:q.get('weights')==='1',
       edits:custom?url.hash:null,trace,code,view};

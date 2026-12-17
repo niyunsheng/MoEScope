@@ -1,6 +1,6 @@
 const MoeDiagram = (() => {
   'use strict';
-  const {WIDTH, columns, headX, halfWidths, expertX, cellRadius, forkX, mergeX, top, gap, makeFlow, connections} = MoeFlow;
+  const {columns, headX, halfWidths, expertX, cellRadius, forkX, mergeX, top, gap, makeFlow, connections} = MoeFlow;
 
   // The router and diagram use the same color for each expert ID.
   const palette = [
@@ -16,6 +16,12 @@ const MoeDiagram = (() => {
 
   function describe(edge,details,c) {
     const {kind,rows,branch:a}=edge;
+    if (edge.tokens) {
+      const names=edge.tokens.map(({t})=>tokenName(t)).join(', ');
+      const operation=kind==='shared-in'?'Shared expert · Full-width inputs':'Shared expert · S0 outputs → Add';
+      return {title:`${operation} · R${edge.rank} · ${names} · Local`,rows};
+    }
+    if (kind==='add') return {title:`Add · t${edge.t} · Routed output + shared output`,rows};
     if (edge.t!=null) {
       const token=tokenName(edge.t);
       const title=kind==='project'?`Down-projection · ${token} → latent vector`:
@@ -75,24 +81,35 @@ const MoeDiagram = (() => {
     return {title:local[kind],rows};
   }
 
-  function wire(edge) {
-    const {id,kind,x1,y1,x2,y2,remote,branch,info}=edge;
-    const curves=(edge.segments || [edge]).map(s=>{
+  function wirePath(edge) {
+    const {kind,x1,y1,x2,y2}=edge;
+    const start=`M${x1} ${y1} `;
+    if (kind==='shared-in') return start+`V${y2+14} Q${x1} ${y2} ${x1+14} ${y2} H${x2}`;
+    if (kind==='shared-out') return start+`H${x2-14} Q${x2} ${y1} ${x2} ${y1+14} V${y2}`;
+    return start+(edge.segments || [edge]).map(s=>{
       const mid=(s.x1+s.x2)/2;
       return `C${mid} ${s.y1} ${mid} ${s.y2} ${s.x2} ${s.y2}`;
-    });
-    const d=`M${x1} ${y1} ${curves.join(' ')}`;
-    // The wider, continuous hit path also covers the gaps of a dashed line.
+    }).join(' ');
+  }
+
+  function wire(edge) {
+    const {id,kind,x2,y2,remote,branch,info}=edge;
     const head=edge.rows[0]?.head;
-    const projection=head!=null && !branch && !edge.splitKey;
-    const type=projection?`head-link h${head}`:edge.splitKey?'split-link':edge.t!=null?'projection':branch?'':'shared';
-    const color=projection?'var(--head)':branch?palette[branch.e]:edge.splitKey?(remote?'#5089c7':'#92a6bf'):'#326cad';
+    let type='';
+    if (edge.tokens || kind==='add') type='shared-link';
+    else if (edge.splitKey) type='split-link';
+    else if (!branch && head!=null) type=`head-link h${head}`;
+    else if (!branch && edge.t==null) type='payload-link';
+    const color=branch?`style="--wire:${palette[branch.e]}"`:'';
+    // The wider, continuous hit path also covers the gaps of a dashed line.
+    const d=wirePath(edge);
     return `<g class="edge ${kind} ${remote?'remote':'local'} ${type}"
-        data-edge="${id}" data-from="${edge.from}" data-to="${edge.to}" style="--wire:${color}"
+        data-edge="${id}" data-from="${edge.from}" data-to="${edge.to}" ${color}
         role="button" tabindex="0" aria-pressed="false" aria-label="${info.title}">
       <path class="edge-hit" d="${d}"/>
       <path class="edge-line" d="${d}"/>
-      ${edge.splitKey?`<polyline points="${x2-7},${y2-3} ${x2-2},${y2} ${x2-7},${y2+3}"/>`:''}
+      ${kind==='shared-out'?`<polyline points="${x2-3},${y2-7} ${x2},${y2-2} ${x2+3},${y2-7}"/>`:''}
+      ${edge.splitKey || kind==='shared-in'?`<polyline points="${x2-7},${y2-3} ${x2-2},${y2} ${x2-7},${y2+3}"/>`:''}
     </g>`;
   }
 
@@ -133,7 +150,26 @@ const MoeDiagram = (() => {
     })).join('');
   }
 
-  function tokenNode(token,output,margin,c) {
+  function sharedNodes({input,output,shared}) {
+    const {groups,half}=shared;
+    return groups.map(({rank,y,start,end,tokens})=>{
+      const label=`Shared expert S0 · R${rank} · ${tokens.length} local token${tokens.length===1?'':'s'}`;
+      const frame=(key,x)=>`<rect class="shared-frame" data-node="shared-${key}-${rank}"
+        x="${x-24}" y="${start}" width="48" height="${end-start}" rx="9"/>`;
+      return `${frame('input',input)}${frame('add',output)}
+        <g class="shared-bank" transform="translate(${expertX} ${y})" data-node="shared-${rank}"
+            data-operation="shared" role="button" aria-label="${label}" tabindex="0" aria-pressed="false">
+          <title>${label}</title>
+          <rect class="op-hit" x="${-half}" y="-15" width="${2*half}" height="30" rx="7"/>
+          <text x="-15" y="4">Shared expert</text>
+          <rect class="shared-chip" x="${half-33}" y="-10" width="24" height="20" rx="4"/>
+          <text class="shared-id" x="${half-21}" y="3.5">S0</text>
+        </g>`;
+    }).join('');
+  }
+
+  function tokenNode(token,output,flow) {
+    const {margin,shared}=flow;
     const {y,t,src}=token;
     const x=columns[output?8:0], key=(output?'out-':'in-')+t;
     const label=tokenName(t);
@@ -146,10 +182,18 @@ const MoeDiagram = (() => {
           <text y="4">${text}</text>
         </g>`;
     }
-    if (c.type==='multi-latent') return cell(output?headX.output:headX.input,'raw-'+key,label);
-    if (!margin) return cell(x,key,label);
-    const routed=`z${t}`;
-    return cell(x+(output?margin:-margin),'raw-'+key,label)+cell(x,key,routed,true);
+    const node=flow.prefix+key;
+    const projected=margin?cell(x,key,'z'+t,true):'';
+    if (output && shared) {
+      const plus=`<g class="shared-plus" transform="translate(${flow.output} ${y})"
+          data-operation="add" data-node="${node}" role="button" tabindex="0"
+          aria-label="Add shared and routed outputs for ${label}" aria-pressed="false">
+        <rect class="op-hit" x="-19" y="-12" width="38" height="24" rx="7"/>
+        <path d="M-5 0 H5 M0 -5 V5"/>
+      </g>`;
+      return projected+plus+cell(flow.output+shared.extra,'result-'+t,label);
+    }
+    return cell(output?flow.output:flow.input,node,label)+projected;
   }
 
   function batchNode(expert,output) {
@@ -185,9 +229,13 @@ const MoeDiagram = (() => {
 
   // The sticky header and the scrollable body show adjacent slices of
   // the same SVG coordinate system, including the always-visible boundaries.
-  function boundaries({localOnly,deep,facet,hp,height}) {
+  function boundaries({localOnly,deep,facet,hp,height,shared,ranks,routedHeight},body=false) {
     const spans=hp ? [[62,495],[587,1056]] : localOnly ? [[gap(1).left,gap(3).right],[gap(5).left,gap(8).right]] :
       deep || facet?[[106,499],[583,1056]]:[[84,497],[585,1095]];
+    if (body && shared && (deep || facet)) {
+      return ranks.map(({routedTop})=>spans.map(([x,end])=>
+        `<rect class="api-boundary" x="${x}" y="${routedTop}" width="${end-x}" height="${routedHeight-4}" rx="7"/>`).join('')).join('');
+    }
     return `<g class="boundaries" aria-hidden="true">${spans.map(([x,end])=>
       `<rect class="${deep||facet?'api':'phase'}-boundary" x="${x}" y="5" width="${end-x}"
         height="${deep||facet?height-12:54}" rx="7"/>`).join('')}</g>`;
@@ -215,6 +263,22 @@ const MoeDiagram = (() => {
       button('sum','Sum',flow.slots.sumMid,y,54,['sum'],
         'Sum · Add the already weighted Top-k outputs for each token'+(flow.hp?' within its head.':'.'))
     ];
+    let add='';
+    if (flow.shared) {
+      operations.set('shared',{kinds:new Set(['shared-in','shared-out']),
+        description:'Shared expert · S0 processes each full-width token once on its original rank, independently of Top-k.'});
+      add=button('add','Add',flow.output+flow.shared.extra/2,31,48,['shared-out','add'],
+        'Add · Sum the routed result and S0 output for each token on its original rank.');
+    }
+    const projection=flow.margin ? [
+      button('project','Down-proj',columns[0]-flow.margin/2,rowY,92,['project'],
+        'Down-projection · Project each token to a smaller latent space before routing to experts.'),
+      button('reconstruct','Up-proj',columns[8]+flow.margin/2,rowY,92,['reconstruct'],
+        'Up-projection · Project the combined latent result back to the model width.')
+    ].join('') : '';
+    function render(main,stages=[]) {
+      return `<g class="heading">${main}<g class="operations">${projection}${add}${stages.join('')}</g></g>`;
+    }
     if (flow.hp) {
       const x=headX;
       const left=flow.localOnly?x.received:x.split;
@@ -233,18 +297,12 @@ const MoeDiagram = (() => {
         button('reconstruct','Concat + proj.',(x.output+right)/2,31,100,['reconstruct'],
           `Concat + projection · Join all ${flow.heads} head outputs on the original rank and project back to model width.`)
       ];
-      return `<g class="heading">${stages.join('')}</g>`;
+      return render(stages.join(''));
     }
-    const projection=flow.margin ? [
-      button('project','Down-proj',columns[0]-flow.margin/2,rowY,92,['project'],
-        'Down-projection · Project each token to a smaller latent space before routing to experts.'),
-      button('reconstruct','Up-proj',columns[8]+flow.margin/2,rowY,92,['reconstruct'],
-        'Up-projection · Project the combined latent result back to the model width.')
-    ].join('') : '';
     if (flow.localOnly) {
       const reorder=button('reorder','Reorder',(gap(1).left+gap(3).right)/2,rowY,96,['reorder'],
         'Reorder · Copy each token directly into the batch of each selected expert.');
-      return `<g class="heading">${reorder}${experts}${outputStages(rowY).join('')}<g class="operations">${projection}</g></g>`;
+      return render(reorder+experts+outputStages(rowY).join(''));
     }
     if (flow.facet) {
       const stages=[
@@ -255,7 +313,7 @@ const MoeDiagram = (() => {
       ];
       const send=button('dispatch','Dispatch',302,20,84,['dispatch','expand'],'Dispatch · Gather all tokens and select expert rows locally.');
       const back=button('combine','Combine',819,20,84,['reduce','combine'],'Combine · Sum locally, then reduce across ranks and scatter to the owners.');
-      return `<g class="heading">${send}${experts}${back}<g class="operations">${stages.join('')}</g></g>`;
+      return render(send+experts+back,stages);
     }
     if (flow.deep) {
       const send=button('dispatch','DeepEP dispatch()',302,20,234,['dispatch','expand'],
@@ -264,7 +322,7 @@ const MoeDiagram = (() => {
       const back=button('combine','DeepEP combine()',819,20,218,['reduce','combine'],
         'DeepEP combine · Sum the preweighted rows on each expert rank and return one partial sum per token.',
         'Sum locally → Return once');
-      return `<g class="heading">${send}${experts}${back}<g class="operations">${projection}</g></g>`;
+      return render(send+experts+back);
     }
     const send=button('dispatch','Dispatch',290,20,84,['reorder','send-split','permute'],
       'Dispatch · Reorder and send each token copy with its routing weight, then group by expert.');
@@ -278,36 +336,28 @@ const MoeDiagram = (() => {
       stage('return-split','All-to-All',6,78,'Combine · All-to-All · Return each split of weighted outputs to its source rank.'),
       ...outputStages(45)
     ];
-    return `<g class="heading">${send}${experts}${back}<g class="operations">${projection}${stages.join('')}</g></g>`;
+    return render(send+experts+back,stages);
   }
 
   function background(c,flow) {
-    if (flow.hp) {
-      const ranks=Array.from({length:c.ranks},(_,r)=>{
-        const y=top+r*flow.rankHeight, cy=y+flow.rankHeight/2;
-        const first=r*flow.localHeads, last=first+flow.localHeads-1;
-        const range=first===last?`H${first}`:`H${first}–H${last}`;
-        return `<g class="lane" data-rank="${r}">
-          <rect x="7" y="${y+2}" width="${WIDTH-14}" height="${flow.rankHeight-4}" rx="8" fill="${r%2?'#f5f8fc':'#fbfcfe'}"/>
-          ${[36,1086].map(x=>`<text x="${x}" y="${cy-4}">Rank ${r}</text>
-            <text class="sub" x="${x}" y="${cy+12}">${range}</text>`).join('')}
-        </g>`;
-      });
-      const labels=Array.from({length:flow.heads},(_,h)=>{
-        const r=MoeModel.headRank(c,h);
-        return `<text class="head-id h${h}" x="${expertX}" y="${top+h*flow.lane+15.5}">Head ${h} · R${r}</text>`;
-      });
-      return ranks.join('')+labels.join('');
-    }
-    const per = c.experts/c.ranks;
-    return Array.from({length:c.ranks},(_,r)=>{
-      const cy = top + (r+.5)*flow.lane;
-      return `<g class="lane" transform="translate(${-flow.margin} 0)">
-        <rect x="7" y="${top+r*flow.lane+2}" width="${WIDTH+2*flow.margin-14}" height="${flow.lane-4}" rx="8" fill="${r%2?'#f6f8fc':'#fbfcfe'}"/>
-        <text x="36" y="${cy-4}">Rank ${r}</text>
-        <text class="sub" x="36" y="${cy+13}">${per === 1 ? expertName(r) : `E${r*per}–E${(r+1)*per-1}`}</text>
+    const {hp,width,ranks,rankHeight,margin,shared}=flow;
+    const per=hp?flow.localHeads:c.experts/c.ranks;
+    const labels=hp?[36,width-34]:[shared?30:36];
+    const unit=hp?'H':'E';
+    const lanes=ranks.map(({rank,y,mid})=>{
+      const first=rank*per, last=first+per-1;
+      const range=unit+first+(per>1?'–'+unit+last:'');
+      const color=rank%2 ? (hp?'#f5f8fc':'#f6f8fc') : '#fbfcfe';
+      return `<g class="lane" transform="translate(${-margin} 0)" data-rank="${rank}">
+        <rect x="7" y="${y+2}" width="${width-14}" height="${rankHeight-4}" rx="8" fill="${color}"/>
+        ${labels.map(x=>`<text x="${x}" y="${mid-4}">Rank ${rank}</text>
+          <text class="sub" x="${x}" y="${mid+(hp?12:13)}">${range}</text>`).join('')}
       </g>`;
-    }).join('');
+    });
+    if (hp) flow.headTops.forEach((y,h)=>{
+      lanes.push(`<text class="head-id h${h}" x="${expertX}" y="${y+15.5}">Head ${h} · R${MoeModel.headRank(c,h)}</text>`);
+    });
+    return lanes.join('');
   }
 
   function drawDiagram(svg, header, c, routes) {
@@ -324,19 +374,20 @@ const MoeDiagram = (() => {
     const splitStrength=Math.min(.92,4.5/c.ranks);
     const headStrength=flow.hp?Math.max(.16,Math.min(.75,7/(flow.heads*c.tokens/c.ranks))):1;
     const operations=new Map();
-    const width=WIDTH+2*flow.margin;
+    const {width}=flow;
     svg.parentElement.classList.toggle('extended',!!flow.margin);
     header.setAttribute('viewBox', `${-flow.margin} 0 ${width} ${top}`);
     header.innerHTML=boundaries(flow)+heading(flow,operations);
-    const controls=header.querySelectorAll('[data-operation]');
     svg.setAttribute('viewBox', `${-flow.margin} ${top} ${width} ${flow.height-top}`);
     svg.innerHTML = `${background(c,flow)}
-      ${boundaries(flow)}
+      ${boundaries(flow,true)}
       <g class="wires" style="--strength:${strength};--split-strength:${splitStrength};--head-strength:${headStrength}">${[...edges.values()].map(wire).join('')}</g>
       ${html}
+      ${flow.shared?sharedNodes(flow):''}
       ${flow.slots?restoreTags(flow):junctions(flow,details)}
-      ${flow.tokens.map(t=>tokenNode(t,false,flow.margin,c)+tokenNode(t,true,flow.margin,c)).join('')}
+      ${flow.tokens.map(t=>tokenNode(t,false,flow)+tokenNode(t,true,flow)).join('')}
       ${flow.experts.map(expertNode).join('')}`;
+    const controls=svg.parentElement.querySelectorAll('[data-operation]');
     const lines=svg.querySelectorAll('[data-edge]');
     const nodes=svg.querySelectorAll('[data-node]');
     const titles=svg.querySelectorAll('.split-title[data-info]');
@@ -353,7 +404,7 @@ const MoeDiagram = (() => {
       const selected=new Set(block?.rows || []);
       const matches=a=>(trace?.h==null || trace.h===a.head) && (trace?.t===a.t || trace?.e===a.e);
       const pathTokens=new Set();
-      if (trace && flow.margin) for(const p of flow.packets) {
+      if (trace && (flow.margin || flow.shared)) for(const p of flow.packets) {
         if (block?selected.has(p):p.branches.some(matches)) pathTokens.add(p.t);
       }
       const ends=new Set(), rows=new Set();
@@ -364,6 +415,7 @@ const MoeDiagram = (() => {
         let match=false;
         if (operation) match=operation.kinds.has(edge.kind);
         else if (single) match=edge===single;
+        else if (edge.tokens) match=edge.tokens.some(token=>token.t===trace?.t);
         else if (edge.t!=null) match=pathTokens.has(edge.t);
         else if (block) match=edge.rows.some(p=>selected.has(p));
         else if (trace) match=branch ? matches(branch) :
@@ -375,6 +427,10 @@ const MoeDiagram = (() => {
         if(!match || (edge.splitKey && !single && !operation && !(flow.hp && block))) return;
         ends.add(edge.from);
         ends.add(edge.to);
+        if (edge.tokens && (operation || single)) {
+          const prefix=edge.kind==='shared-in'?'in-':'out-';
+          for (const {t} of edge.tokens) ends.add(flow.prefix+prefix+t);
+        }
         if(branch) rows.add(branch.id);
       });
       nodes.forEach(node=>{
