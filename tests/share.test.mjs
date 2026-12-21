@@ -36,7 +36,12 @@ test('Only changed values appear in the URL, including model-specific defaults',
   assert.equal(link(home),local);
   assert.equal(link({...home,experts:12}),local+'?experts=12');
   assert.equal(link({...home,type:'latent'}),local+'?type=latent');
-  assert.equal(link({...home,type:'facet',backend:'facet'}),local+'?type=facet');
+  const choice={...home,type:'expert-choice'};
+  assert.equal(link(choice),local+'?type=expert-choice');
+  assert.equal(share.read(link(choice)).k,2);
+  assert.equal(share.read(link({...choice,k:1})).k,1);
+  assert.equal(link({...home,backend:'allgather'}),local+'?backend=allgather');
+  assert.equal(link({...home,type:'latent',backend:'allgather'}),local+'?type=latent&backend=allgather');
   assert.equal(link({...home,ranks:1,backend:'local'}),local+'?ep=1');
   assert.equal(link({...multi,heads:2}),local+'?type=multi-latent');
   assert.equal(link(multi,{head:2}),local+'?type=multi-latent&heads=4&head=2');
@@ -54,13 +59,18 @@ test('Undoing every custom row restores the base preset without a routing fragme
 });
 
 test('Stage links keep the selected operation distinct from an unpinned code panel',()=>{
-  const state={c:home,preset:'random',seed:42,panel:{stage:'restore',view:'stage'}};
-  const pinned=share.link({...state,pinned:{operation:'restore'}},local);
-  assert.equal(pinned,local+'?code=un-reorder');
-  assert.deepEqual(share.read(pinned).trace,{operation:'restore'});
+  const state={c:home,preset:'random',seed:42,panel:{stage:'unpermute-sum',view:'stage'}};
+  const pinned=share.link({...state,pinned:{operation:'unpermute-sum'}},local);
+  assert.equal(pinned,local+'?code=unpermute-sum');
+  assert.deepEqual(share.read(pinned).trace,{operation:'unpermute-sum'});
   const panelOnly=share.read(share.link(state,local));
   assert.equal(panelOnly.trace,null);
-  assert.equal(panelOnly.code,'restore');
+  assert.equal(panelOnly.code,'unpermute-sum');
+  const allgather=share.read(local+'?backend=allgather&code=experts');
+  assert.equal(allgather.type,'standard');
+  assert.equal(allgather.backend,'allgather');
+  assert.equal(allgather.code,'experts');
+  assert.deepEqual(allgather.trace,{operation:'experts'});
 });
 
 test('Custom links store only changed rows and replay edits on multiple heads',()=>{
@@ -70,12 +80,12 @@ test('Custom links store only changed rows and replay edits on multiple heads',(
   draft[1]=[{e:2,w:3},{e:1,w:1}];
   tables[2]=model.validateRoutes(draft,c);
   const url=share.link({c,seed,preset:'custom',basePreset:'hot',tables,head:2,draft,
-    pinned:{t:1,h:3},panel:{stage:'restore',view:'full'}},local);
+    pinned:{t:1,h:3},panel:{stage:'unpermute-sum',view:'full'}},local);
   const saved=share.read(url);
   assert.equal(saved.head,2);
   assert.equal(saved.hp,2);
   assert.equal(saved.heads,4);
-  assert.equal(saved.code,'restore');
+  assert.equal(saved.code,'unpermute-sum');
   assert.equal(saved.view,'full');
   assert.deepEqual(saved.trace,{t:1,h:3});
   assert.equal(saved.edits.split('~').length,2);
@@ -96,7 +106,6 @@ test('Only valid model dimensions, head numbers and traces are accepted',()=>{
   const saved=share.read(local+'?type=multi-latent&heads=4&hp=3&head=9&experts=2&topk=4&tokens=0&token=100&seed=4294967296');
   assert.deepEqual([saved.hp,saved.head,saved.k,saved.tokensPerRank,saved.trace,saved.seed],[2,0,2,4,null,model.defaultSeed]);
   assert.equal(share.read(local+'?experts=12&ep=5').ep,2);
-  assert.equal(share.read(local+'?code=un-reorder').trace.operation,'restore');
   const restored=share.read(share.link({c:standard,preset:'random',seed:1,pinned:{operation:'experts'},panel:null},local));
   assert.equal(restored.trace.operation,'experts');
   assert.equal(restored.code,null);
@@ -106,7 +115,7 @@ test('the shared expert is opt-in for all views and stage links round trip',()=>
   assert.equal(share.link({c:{...home,shared:0}},local),local);
   assert.equal(share.link({c:{...home,shared:1}},local),local+'?shared=1');
   assert.equal(share.read(local+'?type=standard&shared=1').shared,1);
-  for (const stage of ['shared','add']) for (const type of ['standard','latent','facet','multi-latent']) {
+  for (const stage of ['shared','add']) for (const type of ['standard','expert-choice','latent','multi-latent']) {
     const c={...(type==='multi-latent'?multi:home),type,shared:1};
     const href=share.link({c,pinned:{operation:stage},panel:{stage,view:'stage'}},local);
     const saved=share.read(href);

@@ -56,7 +56,7 @@ const MoeInspector = (() => {
     }
     if (active==='add') {
       if (config.type==='multi-latent') return 'Add S0 once per original token after concatenating and projecting all heads.';
-      if (config.backend==='facet') return 'Add S0 on the original rank after ReduceScatter to avoid counting it once per rank.';
+      if (config.backend==='allgather') return 'Add S0 on the original rank after ReduceScatter to avoid counting it once per rank.';
       if (config.type==='latent') return 'Add S0 after the routed result is projected back to model width.';
       return 'Add the routed and shared outputs for each token on its original rank.';
     }
@@ -72,12 +72,11 @@ const MoeInspector = (() => {
     }
     if (active==='send-split' || active==='return-split') {
       const back=active==='return-split';
-      const rank=(back?packet?.dst:packet?.src) ?? 0;
-      let {send,receive}=MoeExchange.splitsForRank(diagram.splitSizes,rank);
-      if (back) [send,receive]=[receive,send];
+      const rank=packet?.src ?? 0;
+      const {send,receive}=MoeExchange.splitsForRank(back?diagram.returnSplitSizes:diagram.splitSizes,rank);
       return `${head}Rank ${rank} · send [${send.join(', ')}] → receive [${receive.join(', ')}] · rows per peer`;
     }
-    if (active===example.weightStage) {
+    if (active==='experts') {
       const t=focus?.t ?? packet?.t ?? routes.findIndex(row=>row.some(a=>a.e===focus?.e));
       if (t<0 && focus?.e!=null) return `${head}E${focus.e} received no tokens.`;
       const index=t<0?0:t;
@@ -118,19 +117,22 @@ const MoeInspector = (() => {
 
   function stageFor(trace) {
     if (trace?.operation) return trace.operation;
-    if (trace?.e!=null) return 'experts';
-    if (trace?.t!=null) return example.weightStage;
+    if (trace?.e!=null || trace?.t!=null) return 'experts';
     if (trace?.block) {
       const key=trace.block;
+      const stage=diagram.details.get(key)?.stage;
+      if (stage) return stage;
       if (config.type==='multi-latent') return key.startsWith('c')?'head-return':'head-send';
-      if (key.startsWith('fork-')) return 'dispatch';
-      if (key.startsWith('merge-')) return 'combine';
+      if (key.startsWith('fork-')) return config.backend==='allgather'?'gather':'dispatch';
+      if (key.startsWith('merge-')) return config.backend==='allgather'?'unpermute-sum':'combine';
       return key.startsWith('c')?'return-split':'send-split';
     }
     const kind=diagram.edges.get(trace?.edge)?.kind;
     if (kind==='shared-in' || kind==='shared-out') return 'shared';
     if (kind==='expert-in' || kind==='expert-out') return 'experts';
-    if (config.backend==='facet') return ({dispatch:'gather',combine:'scatter'})[kind] || kind;
+    if (kind==='sum') return 'unpermute-sum';
+    if (config.backend==='allgather') return ({dispatch:'gather',reduce:'unpermute-sum',combine:'scatter'})[kind] || kind;
+    if (kind==='reorder' && (config.ranks===1 || config.type==='multi-latent')) return 'permute';
     if (kind==='expand') return 'dispatch';
     if (kind==='reduce') return 'combine';
     return kind;
@@ -143,7 +145,7 @@ const MoeInspector = (() => {
     example=MoeExchange.program(c,headRoutes);
     focus=pinned;
     const next=stageFor(pinned) ?? active;
-    active=example.stages.has(next)?next:example.weightStage;
+    active=example.stages.has(next)?next:'experts';
     render(false);
   }
 

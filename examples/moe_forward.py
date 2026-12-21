@@ -45,12 +45,13 @@ def moe(x, ids, weights):
     # x [N, D], ids and weights [N, K]
     D = x.size(1)
 
-    # Dispatch / Reorder
+    # Dispatch / Gather by expert (send)
     # A flat slot i belongs to token i // K. Each destination owns LOCAL experts.
     flat_ids = ids.flatten()
     order = flat_ids.argsort(stable=True)
-    send_x = x[order // K]
+    send_tokens = order // K
     send_w = weights.flatten()[order]
+    send_x = x[send_tokens]
     send_counts = torch.bincount(flat_ids, minlength=EXPERTS).view(EP, LOCAL)
 
     # Dispatch / All-to-All
@@ -60,15 +61,18 @@ def moe(x, ids, weights):
     send = send_counts.sum(1).tolist()
     recv = recv_counts.sum(1).tolist()
 
-    # Exchange BF16 rows and FP32 routing weights with identical splits.
+    # Exchange activation rows, routing weights and original token IDs with the same splits.
     recv_x = x.new_empty((sum(recv), D))
     recv_w = weights.new_empty(sum(recv))
+    recv_tokens = send_tokens.new_empty(sum(recv))
     dist.all_to_all_single(recv_x, send_x, output_split_sizes=recv,
                            input_split_sizes=send)
     dist.all_to_all_single(recv_w, send_w, output_split_sizes=recv,
                            input_split_sizes=send)
+    dist.all_to_all_single(recv_tokens, send_tokens, output_split_sizes=recv,
+                           input_split_sizes=send)
 
-    # Dispatch / Permute
+    # Dispatch / Gather by expert (receive)
     # Rebuild local expert IDs from the source-major counts.
     recv_ids = torch.arange(LOCAL).repeat(EP).repeat_interleave(recv_counts.flatten())
     perm = recv_ids.argsort(stable=True)
@@ -85,23 +89,35 @@ def moe(x, ids, weights):
     # Apply each routing weight once on the expert rank, before combine.
     weighted = (expert_y.float() * row_weights[:, None]).to(DTYPE)
 
-    # Combine / Unpermute
-    # Return the weighted rows to source-rank order.
-    send_y = weighted[perm.argsort()]
+    # Gather by token + Sum
+    # Align (original rank, token ID) keys with the expert-ordered output rows.
+    owners = torch.arange(EP).repeat_interleave(recv_counts.sum(1))
+    row_keys = (owners * N + recv_tokens)[perm]
+    return_keys, group = row_keys.unique(sorted=True, return_inverse=True)
+    return_send = torch.bincount(return_keys // N, minlength=EP).tolist()
+
+    # Dispatch already tells the owner which expert ranks will return a partial.
+    # Each peer sends unique tokens in ascending order.
+    expert_ranks = torch.arange(EP).repeat_interleave(send_counts.sum(1))
+    expected_keys = (expert_ranks * N + send_tokens).unique(sorted=True)
+    return_recv = torch.bincount(expected_keys // N, minlength=EP).tolist()
+
+    # Accumulate in FP32 and send one BF16 partial sum per token and peer.
+    partial = torch.zeros((return_keys.numel(), D), dtype=torch.float32)
+    partial.index_add_(0, group, weighted.float())
+    send_y = partial.to(DTYPE)
 
     # Combine / All-to-All
-    # Swap send and receive sizes to return results to the token owners.
-    returned = x.new_empty((sum(send), D))
-    dist.all_to_all_single(returned, send_y, output_split_sizes=send,
-                           input_split_sizes=recv)
+    # The return split sizes count unique token rows, not expert assignments.
+    returned = x.new_empty((sum(return_recv), D))
+    dist.all_to_all_single(returned, send_y, output_split_sizes=return_recv,
+                           input_split_sizes=return_send)
 
-    # Combine / Un-reorder
-    # Undo the initial expert sort to recover [token, Top-k slot, feature].
-    restored = returned[order.argsort()].view(N, K, D)
-
-    # Combine / Sum
-    # The expert outputs are already weighted. Sum the Top-k slots in FP32.
-    return restored.float().sum(dim=1).to(DTYPE)
+    # Gather by token + Sum
+    # Sum the partials from different expert ranks at the original token position.
+    out = torch.zeros_like(x, dtype=torch.float32)
+    out.index_add_(0, expected_keys % N, returned.float())
+    return out.to(DTYPE)
 
 def checked_forward(x):
     ids = EXPERT_IDS[0, rank]
@@ -109,12 +125,13 @@ def checked_forward(x):
     y = moe(x, ids, weights)
 
     # Direct reference: evaluate each selected expert without any permutations.
-    ref = torch.zeros_like(x, dtype=torch.float32)
+    ref = torch.zeros((EP, N, x.size(1)), dtype=torch.float32)
     for t in range(N):
         for j, e in enumerate(ids[t].tolist()):
             value = expert(x[t:t + 1], e)[0]
             contribution = weights[t, j] * value.float()
-            ref[t] += contribution.to(DTYPE).float()  # BF16 combine input
+            ref[e // LOCAL, t] += contribution.to(DTYPE).float()  # BF16 combine input
+    ref = ref.to(DTYPE).float().sum(dim=0)  # Match the BF16 return payload.
     torch.testing.assert_close(y, ref.to(DTYPE), rtol=0.01, atol=0.002)
     return y
 

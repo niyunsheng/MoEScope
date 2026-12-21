@@ -15,7 +15,7 @@ test('experts pick globally after a softmax over experts and keep the selected s
   assert.ok(routes[7][0].w+routes[7][1].w<1);
   for (const seed of [0,42,100]) for (const k of [1,2,4]) {
     const c={...base,k};
-    const scores=model.choiceLogits(c,seed).map(row=>{
+    const scores=model.expertChoices(c,'random',seed).logits.map(row=>{
       const z=row.reduce((sum,x)=>sum+Math.exp(x),0);
       return row.map(x=>Math.exp(x)/z);
     });
@@ -28,28 +28,37 @@ test('experts pick globally after a softmax over experts and keep the selected s
 });
 
 test('fixed expert loads hold with empty tokens, repeated tokens and uneven EP traffic',()=>{
-  for (const [backend,ranks] of [['local',1],['a2a',2],['deepep',2],['a2a',3],['deepep',3]])
+  for (const [backend,ranks] of [['local',1],['a2a',2],['deepep',2],['a2a',3],['deepep',3],['allgather',3]])
   for (const preset of ['random','balanced','local','hot']) for (const k of [1,2,4]) {
     const c={...base,backend,ranks,experts:12,k,tokens:ranks*4};
     const routes=model.routesFor(c,preset);
     const f=flow.makeFlow(c,routes), edges=flow.connections(f);
-    assert.deepEqual(model.validateEditor(model.editorRows(c,routes),c),routes);
+    assert.deepEqual(model.validateRoutes(model.editorRows(c,routes),c),routes);
     assert.ok(f.experts.every(expert=>expert.members.length===k));
     assert.equal(new Set(edges.map(e=>e.id)).size,edges.length);
     assert.equal(edges.filter(e=>e.kind==='expert-in').length,c.experts*k);
+    if (backend==='allgather') assert.equal(f.packets.length,ranks*c.tokens);
     if (preset==='hot') {
       assert.ok(routes.slice(0,k).every(row=>row.length===c.experts));
       assert.ok(routes.slice(k).every(row=>!row.length));
-      assert.equal(f.packets.length,backend==='deepep'?ranks*k:c.experts*k);
+      if (backend!=='allgather') assert.equal(f.packets.length,backend==='deepep'?ranks*k:c.experts*k);
     }
     for (const {t,hits} of f.tokens) {
       assert.equal(hits,routes[t].length);
-      if (!hits) assert.ok(!f.packets.some(p=>p.t===t));
+      if (!hits) {
+        const packets=f.packets.filter(p=>p.t===t);
+        assert.equal(packets.length,backend==='allgather'?ranks:0);
+        assert.ok(packets.every(p=>p.branches.length===0));
+      }
     }
-    if (f.slots) {
-      const slots=edges.filter(e=>e.kind==='restore').map(e=>e.y2).sort((a,b)=>a-b);
-      assert.equal(slots.length,c.experts*k);
-      assert.ok(slots.every((y,i)=>!i || y-slots[i-1]>=20));
+    if (f.localOnly) {
+      const sums=edges.filter(e=>e.kind==='sum');
+      assert.equal(sums.length,c.experts*k);
+      for (const {branch,from,to,y2} of sums) {
+        assert.equal(from,'bo-'+branch.e);
+        assert.equal(to,'out-'+branch.t);
+        assert.equal(y2,f.tokens[branch.t].y);
+      }
     }
   }
 });
@@ -59,9 +68,9 @@ test('custom picks round trip in expert order, including token IDs beyond the ex
   const tables=[model.routesFor(c)];
   const picks=model.editorRows(c,tables[0]);
   picks[0]=[{t:7,w:.125},{t:5,w:.25}];
-  const edited=model.validateEditor(picks,c);
+  const edited=model.validateRoutes(picks,c);
   const url=share.link({c,preset:'custom',basePreset:'random',head:0,tables:[edited],seed:42},root);
-  assert.equal(url,root+'?type=expert-choice&experts=4&shared=1&capacity=2&preset=custom#routes=0,0,7,0.125,5,0.25');
+  assert.equal(url,root+'?type=expert-choice&experts=4&shared=1&preset=custom#routes=0,0,7,0.125,5,0.25');
   const state=share.read(url);
   assert.equal(state.k,2);
   assert.deepEqual(share.applyEdits(c,tables,0,state.edits).tables[0],edited);
@@ -80,7 +89,8 @@ test('export selects globally or replays the editor and sums variable numbers of
   assert.match(router,/dist\.all_gather/);
   assert.match(router,/scores\.T\.topk\(CAPACITY, dim=1\)/);
   assert.doesNotMatch(source,/WEIGHTS\.sum|order \/\/ K|Top-k/);
-  assert.match(stages.get('sum').source,/index_add_\(0, tokens,/);
+  assert.match(stages.get('reorder').source,/send_tokens = tokens\[order\]/);
+  assert.match(stages.get('unpermute-sum').source,/index_add_\(0, expected_keys % N,/);
   routes.find(row=>row.length)[0].w=0.012345;
   const replay=exchange.program(c,[routes]).stages.get('router').source;
   assert.match(replay,/0\.012345/);

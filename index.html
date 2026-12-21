@@ -4,7 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="Trace tokens through routing, dispatch, expert computation and combine in a forward MoE pass.">
   <title>MoE Scope · Forward explorer</title>
-  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./style.css?v=8">
 </head>
 <body>
   <header class="topbar">
@@ -12,10 +12,9 @@
     <div class="configuration" role="group" aria-label="Model configuration">
       <label class="wide">MoE type<select id="moe-type">
         <option value="standard">DeepSeekMoE</option>
-        <option value="expert-choice">Expert Choice MoE</option>
         <option value="latent">LatentMoE</option>
         <option value="multi-latent">Multi-head LatentMoE</option>
-        <option value="facet">FacetMoE</option>
+        <option value="expert-choice">Expert Choice MoE</option>
       </select></label>
       <label id="experts-field"><span id="expert-label">Routed experts</span><select id="experts"></select></label>
       <label id="shared-field" title="Each shared expert processes every full-width token once on its original rank, outside Top-k routing.">Shared experts<select id="shared-experts"><option selected>0</option><option>1</option></select></label>
@@ -23,7 +22,13 @@
       <label><span id="rank-label">EP ranks</span><select id="ranks"></select></label>
       <label>Tokens / rank<input id="tokens-per-rank" type="number" required min="1" max="16" step="1" value="4"></label>
       <label><span id="topk-label">Top-k</span><select id="topk"></select></label>
-      <label class="wide" id="backend-field">Backend<select id="backend"><option value="a2a" selected>All-to-All</option><option value="hp" hidden>Head Parallel</option><option value="deepep">DeepEP v2 (expanded)</option><option value="facet" hidden>AllGather / ReduceScatter</option><option value="local" hidden>Local only</option></select></label>
+      <label class="wide" id="backend-field">Backend<select id="backend">
+        <option value="allgather">AllGather</option>
+        <option value="a2a" selected>All-to-All</option>
+        <option value="deepep">DeepEP v2 (expanded)</option>
+        <option value="hp" hidden>Head Parallel</option>
+        <option value="local" hidden>Local only</option>
+      </select></label>
     </div>
     <nav aria-label="Project links">
       <button type="button" id="copy-link" class="project-button" title="Copy a link with the current settings and routing">
@@ -120,17 +125,17 @@
         </section>
       </section>
     </div>
-    <footer id="references"><span>MoE Scope · Interactive teaching model</span><nav><a href="https://arxiv.org/abs/2401.06066">DeepSeekMoE ↗</a><a href="https://arxiv.org/abs/2202.09368">Expert Choice ↗</a><a href="https://github.com/deepseek-ai/DeepEP">DeepEP ↗</a><a href="https://arxiv.org/abs/2601.18089">LatentMoE ↗</a><a href="https://arxiv.org/abs/2602.04870">MH LatentMoE ↗</a><a href="https://arxiv.org/abs/2612.12992">FacetMoE ↗</a></nav></footer>
+    <footer id="references"><span>MoE Scope · Interactive teaching model</span><nav><a href="https://arxiv.org/abs/2401.06066">DeepSeekMoE ↗</a><a href="https://arxiv.org/abs/2202.09368">Expert Choice ↗</a><a href="https://github.com/deepseek-ai/DeepEP">DeepEP ↗</a><a href="https://arxiv.org/abs/2601.18089">LatentMoE ↗</a><a href="https://arxiv.org/abs/2602.04870">MH LatentMoE ↗</a></nav></footer>
   </main>
   <!-- Classic scripts also run when the page is opened directly from disk. -->
-  <script src="./model.js"></script>
-  <script src="./share.js"></script>
-  <script src="./flow.js"></script>
-  <script src="./buffers.js"></script>
-  <script src="./diagram.js"></script>
-  <script src="./exchange.js"></script>
-  <script src="./inspector.js"></script>
-  <script src="./app.js"></script>
+  <script src="./model.js?v=13"></script>
+  <script src="./share.js?v=4"></script>
+  <script src="./flow.js?v=15"></script>
+  <script src="./buffers.js?v=16"></script>
+  <script src="./diagram.js?v=28"></script>
+  <script src="./exchange.js?v=23"></script>
+  <script src="./inspector.js?v=18"></script>
+  <script src="./app.js?v=6"></script>
   <script>
     if (!document.querySelector('#diagram .expert')) {
       document.getElementById('diagram-error').hidden = false;

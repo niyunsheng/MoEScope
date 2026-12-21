@@ -25,8 +25,8 @@ const cases=[
   ['multi-latent','hp',1,4,2,'hot',2,1],
   ['multi-latent','hp',2,4,2,'random',4,1],
   ['multi-latent','hp',4,2,1,'balanced',4,1],
-  ['facet','local',1,8,2,'random',2,1],
-  ['facet','facet',2,8,2,'random',2,1],
+  ['latent','allgather',2,8,2,'random',2,1],
+  ['standard','allgather',2,8,2,'random',2,1],
   ['standard','a2a',2,8,2,'random'],
   ['standard','a2a',3,12,3,'hot'], // two ranks receive no expert rows
   ['standard','a2a',2,4,1,'local'],
@@ -35,7 +35,7 @@ const cases=[
   ['standard','local',1,8,2,'random'],
   ['latent','local',1,8,3,'random'],
   ['multi-latent','hp',1,4,4,'hot'],
-  ['facet','local',1,8,3,'random'],
+  ['expert-choice','allgather',2,8,1,'random'],
   ['standard','deepep',2,8,2,'random'],
   ['latent','deepep',2,8,3,'random'],
   ['multi-latent','hp',2,4,4,'hot'],
@@ -48,8 +48,8 @@ const cases=[
   ['multi-latent','hp',2,4,4,'hot',8],
   ['multi-latent','hp',4,4,3,'random',8],
   ['multi-latent','hp',8,4,2,'local',8],
-  ['facet','facet',2,8,3,'random'],
-  ['facet','facet',2,8,2,'hot']
+  ['standard','allgather',2,8,3,'random'],
+  ['standard','allgather',2,8,2,'hot']
 ];
 try {
   for(const [type,backend,ranks,experts,k,preset,heads=2,shared=0] of cases) {

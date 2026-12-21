@@ -1,24 +1,42 @@
 const MoeFlow = (() => {
   'use strict';
-  const {assignments, payloads, headCount, headsPerRank, headRank} = typeof module !== 'undefined' && module.exports
+  const {assignments, payloads, headCount, headsPerRank, headRank, routingMode} = typeof module !== 'undefined' && module.exports
     ? require('./model.js') : MoeModel;
 
   // The diagram has one lane per rank. Its size depends only on configuration,
   // never on a route edit, preset or backend change.
   const WIDTH = 1120;
   // Checkpoints are buffers. Each operation spans the gap between checkpoints.
-  const columns = [78, 188, 360, 470, 612, 722, 894, 998, 1084];
   const halfWidths = [19, 37, 37, 22, 22, 37, 37, 24, 19];
-  const expertX = (columns[3]+columns[4])/2;
+  const inputX=78, outputX=1084;
+  // Center the expert columns between the token columns so both phases have
+  // the same width and the same wire length with matching buffer widths.
+  const expertX=(inputX+outputX)/2;
+  const expertInputX=expertX-71, expertOutputX=expertX+71;
   const cellRadius = 20;
-  const forkX = 316, mergeX = 790;
   const top = 64;
   const center = (i, n) => (i + 0.5) / n;
   function gap(stage) {
-    const left=columns[stage-1]+halfWidths[stage-1];
-    const right=columns[stage]-halfWidths[stage];
-    return {left,right,mid:(left+right)/2};
+    return {left:columns[stage-1]+halfWidths[stage-1],right:columns[stage]-halfWidths[stage]};
   }
+
+  // Space the visible edges of intermediate boxes evenly between two ports.
+  function bufferCenters(left,right,halves) {
+    const spacing=(right-left-2*halves.reduce((sum,half)=>sum+half,0))/(halves.length+1);
+    let x=left;
+    return halves.map(half=>{
+      x+=spacing+2*half;
+      return x-half;
+    });
+  }
+  const dispatchLeft=inputX+halfWidths[0], dispatchRight=expertInputX-halfWidths[3];
+  const combineLeft=expertOutputX+halfWidths[4], combineRight=outputX-halfWidths[8];
+  const [dispatchSend,dispatchReceive]=bufferCenters(dispatchLeft,dispatchRight,halfWidths.slice(1,3));
+  const forkX=(dispatchLeft+dispatchRight)/2, mergeX=(combineLeft+combineRight)/2;
+  const returnHalf=halfWidths[5];
+  const [send,receive]=bufferCenters(combineLeft,combineRight,[returnHalf,returnHalf]);
+  const returnX={send,receive,half:returnHalf};
+  const columns=[inputX,dispatchSend,dispatchReceive,expertInputX,expertOutputX,send,receive,mergeX,outputX];
 
   // Packets arrive in token order. Bucketing once preserves that order
   // within every expert or head, including empty destinations.
@@ -52,8 +70,44 @@ const MoeFlow = (() => {
     return splits;
   }
 
+  function returnSplitBuffers(c,splits) {
+    const byRank=Array.from({length:c.ranks},()=>[]);
+    for (const {src:dst,dst:src,rows} of splits) {
+      const tokens=new Map();
+      for (const packet of rows) {
+        const {t}=packet;
+        if (!tokens.has(t)) tokens.set(t,{key:`${t}@${src}`,t,src,dst,branches:[]});
+        const partial=tokens.get(t);
+        partial.branches.push(...packet.branches);
+        packet.partial=partial;
+      }
+      const key=`${src}-${dst}`;
+      const partials=[...tokens.values()].sort((a,b)=>a.t-b.t);
+      byRank[src].push({src,dst,key,rows:partials,blocks:[{key:key+'-tokens',rows:partials}]});
+    }
+    const sent=Array(c.ranks).fill(0), received=Array(c.ranks).fill(0);
+    return byRank.flat().map(split=>{
+      for (const row of split.rows) {
+        row.sendIndex=sent[split.src]++;
+        row.recvIndex=received[split.dst]++;
+      }
+      return split;
+    });
+  }
+
   // A collapsed block still needs distinct ports for its unlabeled rows.
   const compactLines=n=>Math.max(1,n/3);
+  function fitRows(groups,count,space,minHeight,lines) {
+    // Collapse the largest groups first without dropping any buffer rows.
+    for (const group of [...groups].sort((a,b)=>count(b)-count(a))) {
+      const size=count(group);
+      if (lines*minHeight<=space || size<=1) break;
+      group.summary=true;
+      lines-=size-compactLines(size);
+    }
+    return lines;
+  }
+
   function positionSplit(split, {ranks,routedHeight}) {
     const {src,dst} = split;
     const slot = (routedHeight-8)/ranks.length;
@@ -65,14 +119,7 @@ const MoeFlow = (() => {
     const blocks=split.blocks;
     const empty=blocks.filter(b=>!b.rows.length).length;
     const space=budget-2*blocks.length-empty*10;
-    let lines=split.rows.length;
-    // Reserve separate token labels whenever possible. Collapse only the
-    // largest blocks in a crowded split, without dropping any buffer rows.
-    for (const b of [...blocks].sort((a,b)=>b.rows.length-a.rows.length)) {
-      if (lines*11.5<=space || b.rows.length<=1) break;
-      b.summary=true;
-      lines-=b.rows.length-compactLines(b.rows.length);
-    }
+    const lines=fitRows(blocks,b=>b.rows.length,space,11.5,split.rows.length);
     const line=Math.min(19,space/Math.max(1,lines));
     let y=17+(space-lines*line)/2;
     for (const b of blocks) {
@@ -92,12 +139,8 @@ const MoeFlow = (() => {
   function positionBatches(experts, startY, height) {
     const first=startY+10, bottom=startY+height-10;
     const space=bottom-first-5*(experts.length-1);
-    let lines=experts.reduce((n,e)=>n+Math.max(1,e.members.length),0);
-    for(const expert of [...experts].sort((a,b)=>b.members.length-a.members.length)){
-      if(lines*13<=space || expert.members.length<2) break;
-      lines-=expert.members.length-compactLines(expert.members.length);
-      expert.summary=true;
-    }
+    const initialLines=experts.reduce((n,e)=>n+Math.max(1,e.members.length),0);
+    const lines=fitRows(experts,e=>e.members.length,space,13,initialLines);
     const line=Math.min(17,space/lines);
     let cursor=first, start=0, remaining=space-lines*line;
     for(const expert of experts){
@@ -141,25 +184,15 @@ const MoeFlow = (() => {
     }
   }
 
-  // Un-reorder scatters weighted rows to (token, Top-k slot). Sum consumes
-  // those slots in the router's original order, including within each head.
-  function slotLayout(left,right,x=(left+right)/2) {
-    const half=halfWidths[7];
-    return {left,right,x,half,undoMid:(left+x-half)/2,sumMid:(x+half+right)/2};
-  }
-  function positionSlots(packet,k,cy,height) {
-    for (const a of packet.branches) a.slotY=cy+(center(a.j,k)-.5)*height;
-  }
-  function connectSlots(flow,connect,p,a,from,y1,to,y2) {
-    const {left,x,half,right}=flow.slots;
-    const slot='restore-'+a.id;
-    connect('restore',from,slot,left,y1,x-half,a.slotY,[p],a);
-    connect('sum',slot,to,x+half,a.slotY,right,y2,[p],a);
-  }
-
   // Head Parallel transposes [source, head] blocks before routing. Columns are
   // grouped into equal blocks of N sub-tokens on both exchanges.
-  const headX={input:82,split:186,received:312,slots:734,summed:834,returned:944,output:1036,half:29};
+  const headInput=82, headOutput=1036, headHalf=29;
+  function headColumns(localOnly) {
+    const halves=localOnly?[headHalf]:[headHalf,headHalf];
+    const [split,received=split]=bufferCenters(headInput+halfWidths[0],dispatchRight,halves);
+    const [summed,returned=summed]=bufferCenters(combineLeft,headOutput-halfWidths[8],halves);
+    return {split,received,summed,returned,half:headHalf};
+  }
 
   // One full-width token layout per rank, independent of routing and head count.
   // S0 sits above the routed rows and never enters their communication buffers.
@@ -180,12 +213,12 @@ const MoeFlow = (() => {
       let cursor=routedTop+10;
       for (let i=0;i<n;i++) {
         const t=rank*n+i, height=slack+(sizes?.[t]||0);
-        tokens.push({t,src:rank,y:cursor+height/2,height,hits:loads?.[t]});
+        tokens.push({t,src:rank,y:cursor+height/2,hits:loads?.[t]});
         cursor+=height;
       }
       return {rank,y,routedTop,mid:routedTop+routedHeight/2};
     });
-    const input=hp?headX.input:columns[0]-margin, output=hp?headX.output:columns[8]+margin;
+    const input=hp?headInput:columns[0]-margin, output=hp?headOutput:columns[8]+margin;
     const prefix=hp||margin?'raw-':'';
     let shared=null;
     if (band) {
@@ -193,7 +226,7 @@ const MoeFlow = (() => {
         const local=tokens.slice(rank*n,(rank+1)*n);
         return {rank,y:y+band/2+1,start:local[0].y-17,end:local.at(-1).y+17,tokens:local};
       });
-      shared={groups,band,extra:64,half:72};
+      shared={groups,band,extra:64,addX:output+32,half:72};
     }
     const width=WIDTH+2*margin+(shared?.extra||0);
     return {ranks,rankHeight,routedHeight,tokens,shared,input,output,prefix,margin,width,height:top+c.ranks*rankHeight+6};
@@ -231,16 +264,22 @@ const MoeFlow = (() => {
         const offset=18+center(i,n)*(height-21);
         p.send=send+offset;
         p.receive=receive+offset;
-        positionSlots(p,c.k,p.receive,(height-21)/n);
       });
       blocks.push({key,src,head:h,dst:headRank(c,h),rows,send,receive,height});
     }
-    const slots=slotLayout(gap(5).left,headX.summed-headX.half,headX.slots);
-    return {...layout,hp:true,localOnly,heads,localHeads,headTops,blocks,packets,experts,lane,slots,perHead:c.experts,splits:[]};
+    const headX=headColumns(localOnly);
+    return {...layout,hp:true,localOnly,heads,localHeads,headTops,blocks,packets,experts,lane,headX,perHead:c.experts,splits:[]};
+  }
+
+  function connectExpert(connect,packet,branch,expert,input,output) {
+    const {left,right}=gap(4);
+    const cell='expert-'+(expert.key??expert.e);
+    connect('expert-in',input,cell,left,branch.batchY,expertX-cellRadius,expert.y,[packet],branch);
+    connect('expert-out',cell,output,expertX+cellRadius,expert.y,right,branch.batchY,[packet],branch);
   }
 
   function headConnections(flow,connect) {
-    const x=headX, half=x.half, local=flow.localOnly;
+    const x=flow.headX, half=x.half, local=flow.localOnly;
     if (!local) for(const b of flow.blocks) {
       const srcY=b.send+b.height/2, dstY=b.receive+b.height/2;
       const other=b.src!==b.dst;
@@ -252,22 +291,21 @@ const MoeFlow = (() => {
     for (const p of flow.packets) {
       const start='in-'+p.key, end='out-'+p.key;
       connect('project','raw-in-'+p.t,local?start:'split-'+p.key,
-        x.input+19,p.source,(local?x.received:x.split)-half,p.send,[p]);
+        flow.input+halfWidths[0],p.source,x.split-half,p.send,[p]);
       connect('reconstruct',local?end:'returned-'+p.key,'raw-out-'+p.t,
-        (local?x.summed:x.returned)+half,p.send,x.output-19,p.source,[p]);
+        x.returned+half,p.send,flow.output-halfWidths[8],p.source,[p]);
       for(const a of p.branches) {
         const expert=flow.experts[p.head*flow.perHead+a.e], key=expert.key;
-        const input='bi-'+key, output='bo-'+key, cell='expert-'+key;
+        const input='bi-'+key, output='bo-'+key;
         connect('reorder',start,input,x.received+half,p.receive,gap(3).right,a.batchY,[p],a);
-        connect('expert-in',input,cell,gap(4).left,a.batchY,expertX-cellRadius,expert.y,[p],a);
-        connect('expert-out',cell,output,expertX+cellRadius,expert.y,gap(4).right,a.batchY,[p],a);
-        connectSlots(flow,connect,p,a,output,a.batchY,end,p.receive);
+        connectExpert(connect,p,a,expert,input,output);
+        connect('sum',output,end,combineLeft,a.batchY,x.summed-half,p.receive,[p],a);
       }
     }
   }
 
   function sharedConnections({input,output,prefix,shared},edges) {
-    const {extra,groups,half}=shared;
+    const {addX,extra,groups,half}=shared;
     for (const {rank,y,start,tokens} of groups) {
       const batch={rank,rows:[],remote:false,tokens};
       edges.push({...batch,id:`shared-in-${rank}`,kind:'shared-in',
@@ -275,7 +313,7 @@ const MoeFlow = (() => {
         x1:input,y1:start,x2:expertX-half,y2:y});
       edges.push({...batch,id:`shared-out-${rank}`,kind:'shared-out',
         from:`shared-${rank}`,to:`shared-add-${rank}`,
-        x1:expertX+half,y1:y,x2:output,y2:start});
+        x1:expertX+half,y1:y,x2:addX,y2:start});
       for (const {t,y:cy} of tokens) {
         edges.push({id:`add-${t}`,kind:'add',t,rows:[],remote:false,
           from:prefix+'out-'+t,to:`result-${t}`,
@@ -286,19 +324,22 @@ const MoeFlow = (() => {
 
   function makeFlow(c, routes) {
     const packets=payloads(c,assignments(c,routes));
-    if (c.type==='multi-latent') return makeHeadFlow(c,packets);
-    const localOnly=c.ranks===1;
-    const deep=!localOnly && c.backend==='deepep', facet=!localOnly && c.backend==='facet';
-    const packed=!localOnly && !deep && !facet;
+    const mode=routingMode(c);
+    if (mode==='hp') return makeHeadFlow(c,packets);
+    const localOnly=mode==='local', deep=mode==='deepep', allgather=mode==='allgather';
+    const packed=mode==='a2a';
     const localCount = c.experts / c.ranks;
     const perRank = c.tokens / c.ranks;
     // With two or more experts per rank, even every token can fan out on
     // the same rank. Allow 8px per compact junction and a small gutter.
     const choice=c.type==='expert-choice';
-    const junctionSpace=facet || (localCount>1 && (choice || c.k>1)) ? c.tokens*10 : 0;
+    const junctionSpace=allgather || (localCount>1 && (choice || c.k>1)) ? c.tokens*10 : 0;
     const minSpace=Math.max(108,localCount*60,perRank*30,choice?0:perRank*c.k*21,
       c.experts*16+c.ranks*28,junctionSpace);
-    const layout=rankLayout(c,minSpace+20,choice?routes.map(row=>row.length):null);
+    // Keep the same lanes across backends, with room for one clickable
+    // All-to-All return row per token and peer.
+    const returnHeight=localOnly?0:8+c.ranks*(30+14*perRank);
+    const layout=rankLayout(c,Math.max(minSpace+20,returnHeight),choice?routes.map(row=>row.length):null);
     const space=layout.routedHeight-20;
     const y=(rank,i,count)=>layout.ranks[rank].routedTop+10+center(i,count)*space;
     const experts = Array.from({length: c.experts}, (_, e) => ({
@@ -306,14 +347,13 @@ const MoeFlow = (() => {
       y: y(Math.floor(e / localCount), e % localCount, localCount)
     }));
     // Only All-to-All exposes the packed send and receive buffers.
-    const slots=packed?slotLayout(gap(7).left,gap(8).right,columns[7])
-      :localOnly?slotLayout(gap(5).left,gap(8).right):null;
     const splits=packed ? splitBuffers(c,packets) : [];
+    const returnSplits=packed ? returnSplitBuffers(c,splits) : [];
     for(const split of splits) positionSplit(split,layout);
+    for(const split of returnSplits) positionSplit(split,layout);
     for (const p of packets) {
       const token=layout.tokens[p.t];
       p.source=token.y;
-      if (slots) positionSlots(p,token.hits??c.k,p.source,token.height);
       for(const a of p.branches) experts[a.e].members.push(a);
     }
     const fanOut=deep && packets.some(p=>p.branches.length>1);
@@ -321,14 +361,12 @@ const MoeFlow = (() => {
       const r=row.rank;
       positionBatches(experts.slice(r*localCount,(r+1)*localCount),row.routedTop,layout.routedHeight);
       if (fanOut) positionJunctions(packets,row,layout.routedHeight);
-      if (facet) {
-        const compact=space/c.tokens<21;
-        for(const p of packets) if (p.dst===r) {
-          p.junction={y:y(r,p.t,c.tokens),compact,half:compact?4:20};
-        }
-      }
     }
-    return {...layout,packets,splits,slots,experts,localOnly,deep,facet,choice,lane:layout.rankHeight};
+    if (allgather) {
+      const compact=space/c.tokens<21;
+      for (const p of packets) p.junction={y:y(p.dst,p.t,c.tokens),compact,half:compact?4:20};
+    }
+    return {...layout,packets,splits,returnSplits,experts,localOnly,deep,allgather,choice,lane:layout.rankHeight};
   }
 
   // Each connection knows both its endpoints and its logical rows. Several
@@ -367,11 +405,18 @@ const MoeFlow = (() => {
     for(const s of flow.splits) {
       if(!s.rows.length) continue;
       const send=s.send+s.height/2, receive=s.receive+s.height/2;
-      for(const reverse of [false,true]) {
-        const {left,right}=gap(reverse?6:2);
-        const key=(reverse?'c':'d')+s.key;
-        connect(reverse?'return-split':'send-split',key+'-before',key+'-after',
-          left,reverse?receive:send,right,reverse?send:receive,s.rows,null,s.src!==s.dst,key);
+      const {left,right}=gap(2), key='d'+s.key;
+      connect('send-split',key+'-before',key+'-after',left,send,right,receive,s.rows,null,s.src!==s.dst,key);
+    }
+    for(const s of flow.returnSplits) {
+      if(!s.rows.length) continue;
+      const key='c'+s.key, block='c'+s.blocks[0].key;
+      const {send,receive,half}=returnX;
+      connect('return-split',key+'-before',key+'-after',
+        send+half,s.send+s.height/2,receive-half,s.receive+s.height/2,s.rows,null,s.src!==s.dst,key);
+      for (const row of s.rows) {
+        connect('sum',block+'-after','out-'+row.t,
+          receive+half,row.receive,gap(8).right,flow.tokens[row.t].y,[row]);
       }
     }
     for (const p of flow.packets) {
@@ -385,16 +430,14 @@ const MoeFlow = (() => {
         connect('combine',merge,end,mergeX+joint.half,joint.y,gap(8).right,p.source,[p],null,remote);
       }
       for (const a of p.branches) {
-        const input='bi-'+a.e, output='bo-'+a.e, expert='expert-'+a.e;
-        const y=flow.experts[a.e].y;
+        const input='bi-'+a.e, output='bo-'+a.e;
         const batch=a.batchY;
-        const {left,right}=gap(4);
         if (joint) {
-          connect('expand',fork,input,forkX+joint.half,joint.y,gap(3).right,batch,[p],a);
+          connect(flow.allgather?'permute':'expand',fork,input,forkX+joint.half,joint.y,gap(3).right,batch,[p],a);
           connect('reduce',output,merge,gap(5).left,batch,mergeX-joint.half,joint.y,[p],a);
         } else if (flow.localOnly) {
           connect('reorder',start,input,gap(1).left,p.source,gap(3).right,batch,[p],a);
-          connectSlots(flow,connect,p,a,output,batch,end,p.source);
+          connect('sum',output,end,combineLeft,batch,combineRight,p.source,[p],a);
         } else if (flow.deep) {
           connect('dispatch',start,input,gap(1).left,p.source,gap(3).right,batch,[p],a,remote);
           connect('combine',output,end,gap(5).left,batch,gap(8).right,p.source,[p],a,remote);
@@ -405,11 +448,11 @@ const MoeFlow = (() => {
           };
           through(1,'reorder',start,p.source,'d'+p.block+'-before',p.send);
           through(3,'permute','d'+p.block+'-after',p.receive,input,batch);
-          through(5,'unpermute',output,batch,'c'+p.block+'-before',p.receive);
-          connectSlots(flow,connect,p,a,'c'+p.block+'-after',p.send,end,p.source);
+          const partial=p.partial;
+          connect('local-sum',output,`c${partial.src}-${partial.dst}-tokens-before`,gap(5).left,batch,
+            returnX.send-returnX.half,partial.send,[p],a);
         }
-        connect('expert-in',input,expert,left,batch,expertX-cellRadius,y,[p],a);
-        connect('expert-out',expert,output,expertX+cellRadius,y,right,batch,[p],a);
+        connectExpert(connect,p,a,flow.experts[a.e],input,output);
       }
     }
     return edges;
@@ -441,7 +484,7 @@ const MoeFlow = (() => {
     return min;
   }
 
-  return { WIDTH, columns, headX, halfWidths, expertX, cellRadius, forkX, mergeX, top, gap, makeFlow, connections, curveDistanceSquared };
+  return { columns, returnX, halfWidths, expertX, cellRadius, forkX, mergeX, top, gap, makeFlow, connections, curveDistanceSquared };
 
 })();
 

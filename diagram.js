@@ -1,6 +1,8 @@
 const MoeDiagram = (() => {
   'use strict';
-  const {columns, headX, halfWidths, expertX, cellRadius, forkX, mergeX, top, gap, makeFlow, connections} = MoeFlow;
+  const {columns, halfWidths, expertX, cellRadius, forkX, mergeX, top, gap, makeFlow, connections} = MoeFlow;
+  const {localStageNames:{gather,gatherSum},summedToken}=MoeModel;
+  const {tokenCell,tokenLabel:tokenName}=MoeBuffers;
 
   // The router and diagram use the same color for each expert ID.
   const palette = [
@@ -9,7 +11,6 @@ const MoeDiagram = (() => {
     '#ac4b2d', '#298951', '#b840ad', '#8a6b1b',
     '#575f74', '#ab3449', '#526c9a', '#895567'
   ];
-  const tokenName = t => `t${t}`;
   const expertName = e => `E${e}`;
   const expertLabel=expert=>expertName(expert.e)+(expert.head==null?'':MoeModel.headSuffix(expert.head));
   const expertTitle = expert => `${expertLabel(expert)} · Rank ${expert.rank} · ${expert.members.map(a=>tokenName(a.t)).join(', ') || 'Idle'}`;
@@ -33,20 +34,20 @@ const MoeDiagram = (() => {
       return {...split,title:`All-to-All · ${split.title}`};
     }
     const p=rows[0];
-    if (kind==='restore' || kind==='sum') {
+    if (kind==='sum' && !a) {
+      return {title:`${gatherSum} · R${p.dst} · Add the partial sum from R${p.src} to ${tokenName(p.t)}`,rows};
+    }
+    if (kind==='sum') {
       const where=p.head==null?`R${p.src}`:`Head ${p.head} · R${p.dst}`;
-      const slot=c.type==='expert-choice'?`t${p.t} · E${a.e} pick ${a.pick+1}`:`t${p.t} Top ${a.j+1}`;
-      const row=p.sendIndex==null?`E${a.e} row ${a.expertRow}`:`recv[${p.sendIndex}] · E${a.e}`;
-      const title=kind==='restore'?`Un-reorder · ${where} · ${row} → ${slot}`:
-        `Sum · ${where} · Add the weighted E${a.e} output from ${slot} to t${p.t}`;
-      return {title,rows};
+      const label=tokenName(p.t,false,p.head);
+      return {title:`${gatherSum} · ${where} · Add the weighted E${a.e} output to ${summedToken(label)}`,rows};
     }
     if (p.head!=null) {
       const where=`Head ${p.head} · R${p.dst}`;
       const titles={
         project:`Project + split · t${p.t} on R${p.src} → head ${p.head}`,
         reconstruct:`Concat + projection · Head ${p.head} → t${p.t} on R${p.src}`,
-        reorder:`Reorder · ${where} · t${p.t} → E${a?.e} row ${a?.expertRow}`
+        reorder:`${gather} · ${where} · t${p.t} → E${a?.e} row ${a?.expertRow}`
       };
       if (titles[kind]) return {title:titles[kind],rows};
     }
@@ -54,10 +55,10 @@ const MoeDiagram = (() => {
       const back=kind==='combine';
       const [from,to]=back?[p.dst,p.src]:[p.src,p.dst];
       const group=p.branches.map(b=>back?`E${b.e} (w=${Number(b.w.toFixed(3))})`:`E${b.e}`).join(' + ');
-      const facet=c.backend==='facet';
-      const name=facet?(back?'ReduceScatter':'AllGather'):`DeepEP ${kind}`;
+      const allgather=c.backend==='allgather';
+      const name=allgather?(back?'ReduceScatter':'AllGather'):`DeepEP ${kind}`;
       const title=`${name} · t${p.t} · R${from} → R${to} · ${group || 'No local expert'}`;
-      const range=facet?(back?(group?'Weighted partial sum':'Zero contribution'):'One copy per rank'):
+      const range=allgather?(back?(group?'Weighted partial sum':'Zero contribution'):'One copy per rank'):
         back?'1 partial sum':p.junction?`1 payload → ${p.branches.length} expert rows`:'1 payload';
       const info={title,range,local:!edge.remote,rows};
       if (p.junction) details.set(back?edge.from:edge.to,info);
@@ -69,14 +70,15 @@ const MoeDiagram = (() => {
     const branch=`${token} · ${expert}`;
     const weight=Number(a.w.toFixed(3));
     const local={
-      expand:`Local fan-out · R${p.dst} · ${token} → ${batch}`,
-      reduce:`Local sum · R${p.dst} · Add the weighted output of ${batch} to ${token}`,
-      reorder:c.ranks===1 ? `Reorder · ${token} → ${batch}` :
-        `Reorder · R${p.src} · ${token} → ${send} · ${expert} on R${p.dst}`,
-      permute:`Permute · R${p.dst} · ${branch} · ${recv} → ${batch}`,
+      expand:`${gather} · R${p.dst} · ${token} → ${batch}`,
+      reduce:`${gatherSum} · R${p.dst} · Add the weighted output of ${batch} to ${summedToken(token)}`,
+      reorder:c.ranks===1 ? `${gather} · ${token} → ${batch}` :
+        `${gather} · R${p.src} · ${token} → ${send} · ${expert} on R${p.dst}`,
+      permute:c.backend==='allgather'?`${gather} · R${p.dst} · X[${a.t}] → ${batch}`:
+        `${gather} · R${p.dst} · ${branch} · ${recv} → ${batch}`,
       'expert-in':`Expert input · R${p.dst} · ${token} → ${batch}`,
       'expert-out':`Expert output · R${p.dst} · ${weight} × ${batch} → ${token}`,
-      unpermute:`Unpermute · R${p.dst} · ${branch} · ${batch} → send[${p.recvIndex}]`
+      'local-sum':`${gatherSum} · R${p.dst} · Add the weighted output of ${batch} to ${summedToken(token)}`
     };
     return {title:local[kind],rows};
   }
@@ -120,44 +122,27 @@ const MoeDiagram = (() => {
         const kind=back?'merge':'fork';
         const id=kind+'-'+p.key;
         const title=details.get(id).title;
-        const unused=flow.facet && !p.branches.length;
-        const label=unused && back?'0':compact?(back?'Σ':''):(back?'Σ ':'')+tokenName(p.t);
+        const unused=flow.allgather && !p.branches.length;
+        const token=tokenName(p.t,flow.margin);
+        const label=unused && back?'0':compact?(back?'Σ':''):back?summedToken(token):token;
         const h=compact?8:18;
-        return `<g class="junction ${kind}${unused?' unused':''}${compact?' compact':''}" data-node="${id}" data-info="${id}"
+        return `<g class="intermediate-token junction ${kind}${unused?' unused':''}${compact?' compact':''}" data-node="${id}" data-info="${id}"
             role="button" tabindex="0" aria-pressed="false" aria-label="Trace ${title}"
             transform="translate(${back?mergeX:forkX} ${y})">
           <title>${title}</title>
-          <rect x="${-half}" y="${-h/2}" width="${half*2}" height="${h}" rx="${h/2}"/>
-          <text y="${compact?2.5:3.6}">${label}</text>
+          ${tokenCell(label,h,half,compact)}
         </g>`;
       }).join('');
     }).join('');
   }
 
-  function restoreTags(flow) {
-    const {x,half}=flow.slots;
-    return flow.packets.flatMap(p=>p.branches.map(a=>{
-      const name=expertName(a.e);
-      const head=p.head==null?'':`Head ${p.head} · `;
-      const title=flow.choice?`Un-reorder · ${name} pick ${a.pick+1} → t${p.t}`:
-        `Un-reorder · ${head}${tokenName(p.t)} Top ${a.j+1} · ${name}`;
-      return `<g class="restore-tag" data-node="restore-${a.id}" transform="translate(${x} ${a.slotY})"
-        style="--block:${palette[a.e]}" role="button" tabindex="0" data-token="${p.t}" data-h="${p.head??''}" aria-label="${title}" aria-pressed="false">
-        <title>${title}</title>
-        <rect x="${-half}" y="-8" width="${2*half}" height="16" rx="4"/>
-        <text x="-11" y="3.5">${tokenName(p.t)}</text>
-        <text class="expert-tag" x="11" y="3.5">${name}</text>
-      </g>`;
-    })).join('');
-  }
-
-  function sharedNodes({input,output,shared}) {
-    const {groups,half}=shared;
+  function sharedNodes({input,shared}) {
+    const {groups,half,addX}=shared;
     return groups.map(({rank,y,start,end,tokens})=>{
       const label=`Shared expert S0 · R${rank} · ${tokens.length} local token${tokens.length===1?'':'s'}`;
-      const frame=(key,x)=>`<rect class="shared-frame" data-node="shared-${key}-${rank}"
-        x="${x-24}" y="${start}" width="48" height="${end-start}" rx="9"/>`;
-      return `${frame('input',input)}${frame('add',output)}
+      const frame=(key,x,halfWidth)=>`<rect class="shared-frame" data-node="shared-${key}-${rank}"
+        x="${x-halfWidth}" y="${start}" width="${halfWidth*2}" height="${end-start}" rx="9"/>`;
+      return `${frame('input',input,24)}${frame('add',addX,10)}
         <g class="shared-bank" transform="translate(${expertX} ${y})" data-node="shared-${rank}"
             data-operation="shared" role="button" aria-label="${label}" tabindex="0" aria-pressed="false">
           <title>${label}</title>
@@ -176,103 +161,117 @@ const MoeDiagram = (() => {
     const label=tokenName(t);
     const missed=token.hits===0;
     const info=missed?' · No routed expert':flow.choice?` · Selected by ${token.hits} expert${token.hits===1?'':'s'}`:'';
-    function cell(cx,node,text,projected=false) {
-      return `<g class="endpoint ${output?'output':'input'}${projected?' projected':''}${missed?' unselected':''}"
+    function cell(cx,node,text,intermediate=false) {
+      return `<g class="endpoint ${output?'output':'input'}${intermediate?' intermediate-token':''}${missed?' unselected':''}"
           data-token="${t}" data-node="${node}" transform="translate(${cx} ${y})"
           role="button" tabindex="0" aria-label="Trace token ${t} from rank ${src}${info}" aria-pressed="false">
           <title>Trace ${label} · Rank ${src}${info}</title>
-          <rect x="-19" y="-12" width="38" height="24" rx="7"/>
-          <text y="4">${text}</text>
+          ${intermediate?tokenCell(text,18,19):`<rect x="-19" y="-12" width="38" height="24" rx="7"/><text y="4">${text}</text>`}
         </g>`;
     }
     const node=flow.prefix+key;
-    const projected=margin?cell(x,key,'z'+t,true):'';
+    const display=(name,summed)=>summed?(missed?'0':summedToken(name)):name;
+    const projected=margin?cell(x,key,display(tokenName(t,true),output),true):'';
+    const raw=cell(output?flow.output:flow.input,node,display(label,output && !margin && !flow.hp),output && !!shared);
     if (output && shared) {
-      const plus=`<g class="shared-plus" transform="translate(${flow.output} ${y})"
-          data-operation="add" data-node="${node}" role="button" tabindex="0"
+      const plus=`<g class="shared-plus" transform="translate(${shared.addX} ${y})"
+          data-operation="add" data-node="add-${t}" role="button" tabindex="0"
           aria-label="Add shared and routed outputs for ${label}" aria-pressed="false">
-        <rect class="op-hit" x="-19" y="-12" width="38" height="24" rx="7"/>
+        <rect class="op-hit" x="-9" y="-9" width="18" height="18" rx="6"/>
         <path d="M-5 0 H5 M0 -5 V5"/>
       </g>`;
-      return projected+plus+cell(flow.output+shared.extra,'result-'+t,label);
+      return projected+raw+plus+cell(flow.output+shared.extra,'result-'+t,label);
     }
-    return cell(output?flow.output:flow.input,node,label)+projected;
+    return raw+projected;
   }
 
-  function batchNode(expert,output) {
+  function batchNode(expert,output,flow) {
     const {e,top,height,members,summary,start}=expert;
     const index=output?4:3;
     const label=output?'Output':'Input';
     const w=halfWidths[index];
     const count=members.length;
-    const description=`${label} · ${expertLabel(expert)} · rows [${start}:${start+count}] · ${members.map(a=>tokenName(a.t)).join(', ')||'Idle'}`;
+    const description=`${label} · ${expertLabel(expert)} · rows [${start}:${start+count}] · ${members.map(({t})=>tokenName(t)).join(', ')||'Idle'}`;
     const rows=!count || summary
       ? `<text y="${height/2+3.5}">${count?'×'+count:'–'}</text>`
-      : members.map(a=>`<text data-row="${a.id}" y="${a.batchY-top+3.5}">${tokenName(a.t)}</text>`).join('');
+      : members.map(a=>`<g class="intermediate-token" data-row="${a.id}" transform="translate(0 ${a.batchY-top})">
+          ${tokenCell(tokenName(a.t,flow.margin,expert.head),Math.min(18,height/count-2))}
+        </g>`).join('');
     return `<g class="batch ${output?'batch-out':'batch-in'}${count?'':' idle'}" data-expert="${e}"
         data-h="${expert.head??''}" data-node="${output?'bo':'bi'}-${expert.key??e}" style="--expert:${palette[e]}" transform="translate(${columns[index]} ${top})"
         role="button" tabindex="0" aria-pressed="false" aria-label="${description}">
       <title>${description}</title>
-      <rect x="${-w}" width="${2*w}" height="${height}" rx="4"/>
+      <rect class="batch-frame" x="${-w}" width="${2*w}" height="${height}" rx="4"/>
       ${rows}
     </g>`;
   }
 
-  function expertNode(expert) {
+  function expertNode(expert,flow) {
     const {e,y,members}=expert;
-    return `${batchNode(expert,false)}
+    return `${batchNode(expert,false,flow)}
       <g class="expert${members.length?'':' idle'}" data-node="expert-${expert.key??e}" data-expert="${e}" data-h="${expert.head??''}" transform="translate(${expertX} ${y})"
           style="--expert:${palette[e]}" role="button" tabindex="0" aria-pressed="false" aria-label="${expertTitle(expert)}">
         <title>${expertTitle(expert)}</title>
         <rect class="card" x="${-cellRadius}" width="${cellRadius*2}" y="-16" height="32" rx="6"/>
         <text class="expert-id" y="4">${expertLabel(expert)}</text>
       </g>
-      ${batchNode(expert,true)}`;
+      ${batchNode(expert,true,flow)}`;
   }
 
-  // The sticky header and the scrollable body show adjacent slices of
-  // the same SVG coordinate system, including the always-visible boundaries.
-  function boundaries({localOnly,deep,facet,hp,height,shared,ranks,routedHeight},body=false) {
-    const spans=hp ? [[62,495],[587,1056]] : localOnly ? [[gap(1).left,gap(3).right],[gap(5).left,gap(8).right]] :
-      deep || facet?[[106,499],[583,1056]]:[[84,497],[585,1095]];
-    if (body && shared && (deep || facet)) {
-      return ranks.map(({routedTop})=>spans.map(([x,end])=>
-        `<rect class="api-boundary" x="${x}" y="${routedTop}" width="${end-x}" height="${routedHeight-4}" rx="7"/>`).join('')).join('');
-    }
-    return `<g class="boundaries" aria-hidden="true">${spans.map(([x,end])=>
-      `<rect class="${deep||facet?'api':'phase'}-boundary" x="${x}" y="5" width="${end-x}"
-        height="${deep||facet?height-12:54}" rx="7"/>`).join('')}</g>`;
+  function phaseSpans({hp},body=false) {
+    if (hp) return [[62,expertX-46],[expertX+46,1056]];
+    const inset=body?6:0;
+    return [[gap(1).left+inset,gap(3).right-inset],[gap(5).left+inset,gap(8).right-inset]];
   }
 
-  function heading(flow,operations) {
-    function button(id,name,x,y,w,kinds,description,note='') {
+  function boundaries(flow,body=false) {
+    const {deep,allgather,height,shared,ranks,routedHeight,splits}=flow;
+    if (body && !deep && !allgather && !splits.length) return '';
+    const spans=phaseSpans(flow,body);
+    const bands=!body?[{y:5,h:54}]:shared
+      ?ranks.map(({routedTop})=>({y:routedTop+2,h:routedHeight-4}))
+      :[{y:top+2,h:height-top-9}];
+    return `<g class="boundaries" aria-hidden="true">${bands.flatMap(({y,h})=>spans.map(([x,end],i)=>{
+      const selection=body && !deep?` data-phase-boundary="${i===0?'dispatch':'combine'}" hidden`:'';
+      return `<rect class="${body?'api':'phase'}-boundary" x="${x}" y="${y}" width="${end-x}"
+        height="${h}" rx="7"${selection}/>`;
+    })).join('')}</g>`;
+  }
+
+  function heading(flow,operations,edges) {
+    function button(id,name,x,y,w,kinds,description,note='',qualifier='') {
       operations.set(id,{kinds:new Set(kinds),description});
       const h=note?46:21;
+      const direction={'send-split':'dispatch','return-split':'combine','head-send':'to heads','head-return':'to sources'}[id];
+      const context=qualifier || direction;
       return `<g role="button" tabindex="0" data-operation="${id}" aria-pressed="false"
-          aria-label="${name}${id==='send-split'?' (dispatch)':id==='return-split'?' (combine)':id==='head-send'?' (to heads)':id==='head-return'?' (to sources)':''}"
+          aria-label="${name}${context?` (${context})`:''}"
           transform="translate(${x} ${y})">
         <rect class="op-hit" x="${-w/2}" y="-11" width="${w}" height="${h}" rx="5"/>
         <text y="4">${name}</text>
         ${note?`<text y="26" class="operations">${note}</text>`:''}
       </g>`;
     }
-    const stage=(key,name,i,width,help)=>button(key,name,gap(i).mid,45,width,[key],help);
     const rowY=flow.localOnly?top/2:45;
+    const stage=(key,name,x,width,help,qualifier)=>button(key,name,x,rowY,width,[key],help,'',qualifier);
+    const [sendSpan,returnSpan]=phaseSpans(flow);
+    const dispatchX=(sendSpan[0]+sendSpan[1])/2;
+    const combineX=(returnSpan[0]+returnSpan[1])/2;
+    const wireByKind=new Map();
+    for (const edge of edges.values()) {
+      if (!wireByKind.has(edge.kind)) wireByKind.set(edge.kind,edge);
+    }
+    const wireMid=kind=>{
+      const {x1,x2}=wireByKind.get(kind);
+      return (x1+x2)/2;
+    };
     const experts=button('experts','Experts',expertX,21,74,['expert-in','expert-out'],
       'Experts · Multiply each expert output row by its routing weight before summing.', '× weight');
-    const outputStages=y=>[
-      button('restore','Un-reorder',flow.slots.undoMid,y,86,['restore'],
-        flow.choice?'Un-reorder · Restore the selected token and expert pairs in token order.':
-        'Un-reorder · Undo the expert sort and place each weighted output in its original token and Top-k slot.'),
-      button('sum','Sum',flow.slots.sumMid,y,54,['sum'],
-        flow.choice?'Sum · Add the weighted outputs of all experts that selected each token. An empty sum is zero.':
-        'Sum · Add the already weighted Top-k outputs for each token'+(flow.hp?' within its head.':'.'))
-    ];
     let add='';
     if (flow.shared) {
       operations.set('shared',{kinds:new Set(['shared-in','shared-out']),
         description:'Shared expert · S0 processes each full-width token once on its original rank, independently of routing.'});
-      add=button('add','Add',flow.output+flow.shared.extra/2,31,48,['shared-out','add'],
+      add=button('add','Add',flow.shared.addX,31,48,['shared-out','add'],
         'Add · Sum the routed result and S0 output for each token on its original rank.');
     }
     const projection=flow.margin ? [
@@ -284,65 +283,84 @@ const MoeDiagram = (() => {
     function render(main,stages=[]) {
       return `<g class="heading">${main}<g class="operations">${projection}${add}${stages.join('')}</g></g>`;
     }
+    function renderPhases(dispatch,combine,stages) {
+      const phase=(id,label,x,{kinds,description,note='',width=84})=>
+        button(id,label,x,20,width,kinds,description,note);
+      return render(phase('dispatch','Dispatch',dispatchX,dispatch)+experts+
+        phase('combine','Combine',combineX,combine),stages);
+    }
     if (flow.hp) {
-      const x=headX;
-      const left=flow.localOnly?x.received:x.split;
-      const right=flow.localOnly?x.summed:x.returned;
+      const y=flow.localOnly?top/2:21;
       const stages=[
-        button('project','Project + split',(x.input+left)/2,31,112,['project'],
+        button('project','Project + split',wireMid('project'),y,112,['project'],
           `Project + split · Split each projected token into ${flow.heads} equal head vectors on its source rank.`),
-        flow.localOnly?'':button('head-send','All-to-All',(x.split+x.received)/2,21,102,['head-send'],
+        flow.localOnly?'':button('head-send','All-to-All',wireMid('head-send'),y,102,['head-send'],
           'To heads · Each line carries one head block. Blocks for the same peer travel together in one All-to-All.', 'To heads'),
-        button('reorder','Reorder',(x.received+x.half+gap(3).right)/2,31,104,['reorder'],
-          'Reorder · Copy each sub-token once per Top-k choice and sort the copies and weights together by expert ID.'),
+        button('permute',gather,wireMid('reorder'),y,116,['reorder'],
+          'Gather one sub-token row per selected expert and group the rows and weights by expert.'),
         experts,
-        ...outputStages(31),
-        flow.localOnly?'':button('head-return','All-to-All',(x.summed+x.returned)/2,21,98,['head-return'],
+        button('unpermute-sum',gatherSum,wireMid('sum'),y,144,['sum'],
+          'Gather each head’s weighted expert rows by token and sum them into one row per token.'),
+        flow.localOnly?'':button('head-return','All-to-All',wireMid('head-return'),y,98,['head-return'],
           'To sources · Return one sum per token and head to its source rank in equal blocks.', 'To sources'),
-        button('reconstruct','Concat + proj.',(x.output+right)/2,31,100,['reconstruct'],
+        button('reconstruct','Concat + proj.',wireMid('reconstruct'),y,100,['reconstruct'],
           `Concat + projection · Join all ${flow.heads} head outputs on the original rank and project back to model width.`)
       ];
       return render(stages.join(''));
     }
     if (flow.localOnly) {
-      const reorder=button('reorder','Reorder',(gap(1).left+gap(3).right)/2,rowY,96,['reorder'],
-        'Reorder · Copy each token directly into the batch of each selected expert.');
-      return render(reorder+experts+outputStages(rowY).join(''));
+      const permute=button('permute',gather,(gap(1).left+gap(3).right)/2,rowY,116,['reorder'],
+        'Gather one token row into the batch of each selected expert.');
+      const output=button('unpermute-sum',gatherSum,wireMid('sum'),rowY,144,['sum'],
+        'Add each weighted expert row to the output at its original token position.');
+      return render(permute+experts+output);
     }
-    if (flow.facet) {
+    if (flow.allgather) {
       const stages=[
-        button('gather','AllGather',210,45,100,['dispatch'],'AllGather · Every rank receives every token, independent of routing.'),
-        button('expand','Local routing',380,45,108,['expand'],'Local routing · Send each gathered token to the selected local experts.'),
-        button('reduce','Local sum',712,45,100,['reduce'],'Local sum · Add weighted results per token on each rank. Unused tokens contribute zero.'),
-        button('scatter','ReduceScatter',917,45,120,['combine'],'ReduceScatter · Sum contributions across ranks and deliver each token to its owner.')
+        button('gather','AllGather',wireMid('dispatch'),rowY,92,['dispatch'],
+          'AllGather · Every rank receives the token activations in global token order.'),
+        stage('permute',gather,wireMid('permute'),116,
+          'Gather the selected activation rows into batches for the local experts.'),
+        button('unpermute-sum',gatherSum,wireMid('reduce'),rowY,144,['reduce'],
+          'Add each weighted expert row to the partial sum at its original token position.'),
+        button('scatter','ReduceScatter',wireMid('combine'),rowY,120,['combine'],
+          'ReduceScatter · Sum contributions across ranks and deliver each token to its owner.')
       ];
-      const send=button('dispatch','Dispatch',302,20,84,['dispatch','expand'],'Dispatch · Gather all tokens and select expert rows locally.');
-      const back=button('combine','Combine',819,20,84,['reduce','combine'],'Combine · Sum locally, then reduce across ranks and scatter to the owners.');
-      return render(send+experts+back,stages);
+      return renderPhases({
+        kinds:['dispatch','permute'],
+        description:'Dispatch · AllGather token activations and gather rows into local expert batches.'
+      },{
+        kinds:['reduce','combine'],
+        description:'Combine · Sum weighted expert rows by token locally, then ReduceScatter the partial sums to their owners.'
+      },stages);
     }
     if (flow.deep) {
-      const send=button('dispatch','DeepEP dispatch()',302,20,234,['dispatch','expand'],
-        'DeepEP dispatch · Send each token once per destination rank, then fan out to the selected experts.',
-        'Send once per rank → Fan out locally');
-      const back=button('combine','DeepEP combine()',819,20,218,['reduce','combine'],
-        'DeepEP combine · Sum the preweighted rows on each expert rank and return one partial sum per token.',
-        'Sum locally → Return once');
-      return render(send+experts+back);
+      return renderPhases({
+        kinds:['dispatch','expand'],width:234,note:'Send once per rank → Gather by expert',
+        description:'DeepEP dispatch · Send each token once per destination rank, then gather rows for the selected local experts.'
+      },{
+        kinds:['reduce','combine'],width:218,note:'Sum locally → Return once',
+        description:'DeepEP combine · Sum the preweighted rows on each expert rank and return one partial sum per token.'
+      });
     }
-    const send=button('dispatch','Dispatch',290,20,84,['reorder','send-split','permute'],
-      'Dispatch · Reorder and send each token copy with its routing weight, then group by expert.');
-    const back=button('combine','Combine',840,20,84,['unpermute','return-split','restore','sum'],
-      flow.choice?'Combine · Return weighted contributions and sum them by original token.':
-      'Combine · Return weighted expert outputs, restore Top-k order and sum the slots on the source rank.');
     const stages=[
-      stage('reorder','Reorder',1,68,'Reorder · Sort token copies and their routing weights together by expert ID.'),
-      stage('send-split','All-to-All',2,78,'Dispatch · All-to-All · Send token rows and their weights to the expert ranks using the same splits.'),
-      stage('permute','Permute',3,70,'Permute · Group rows by local expert and apply the same permutation to the weights.'),
-      stage('unpermute','Unpermute',5,86,'Unpermute · Put weighted outputs back in the order received from each source rank.'),
-      stage('return-split','All-to-All',6,78,'Combine · All-to-All · Return each split of weighted outputs to its source rank.'),
-      ...outputStages(45)
+      stage('reorder',gather,wireMid('reorder'),116,'Gather one row per routing assignment and group the rows and weights by destination expert.','send'),
+      stage('send-split','All-to-All',wireMid('send-split'),78,'Dispatch · All-to-All · Send token rows and their weights to the expert ranks using the same splits.'),
+      stage('permute',gather,wireMid('permute'),116,'Group the received rows and weights by local expert.','receive'),
+      stage('local-sum',gatherSum,wireMid('local-sum'),144,
+        'Add the weighted expert rows by original token and rank to produce one partial sum per token.','before return'),
+      stage('return-split','All-to-All',wireMid('return-split'),78,
+        'Combine · All-to-All · Return one partial sum per token and contributing rank.'),
+      button('unpermute-sum',gatherSum,wireMid('sum'),rowY,144,['sum'],
+        'Add the returned partial sums at each original token position.','', 'after return')
     ];
-    return render(send+experts+back,stages);
+    return renderPhases({
+      kinds:['reorder','send-split','permute'],
+      description:'Dispatch · Gather a row per routing assignment, send it with its routing weight, then group the received rows by local expert.'
+    },{
+      kinds:['local-sum','return-split','sum'],
+      description:'Combine · Sum weighted expert rows by token, return the partial sums and add them on the original rank.'
+    },stages);
   }
 
   function background(c,flow) {
@@ -384,17 +402,18 @@ const MoeDiagram = (() => {
     const {width}=flow;
     svg.parentElement.classList.toggle('extended',!!flow.margin);
     header.setAttribute('viewBox', `${-flow.margin} 0 ${width} ${top}`);
-    header.innerHTML=boundaries(flow)+heading(flow,operations);
+    header.innerHTML=boundaries(flow)+heading(flow,operations,edges);
     svg.setAttribute('viewBox', `${-flow.margin} ${top} ${width} ${flow.height-top}`);
     svg.innerHTML = `${background(c,flow)}
       ${boundaries(flow,true)}
       <g class="wires" style="--strength:${strength};--split-strength:${splitStrength};--head-strength:${headStrength}">${[...edges.values()].map(wire).join('')}</g>
       ${html}
       ${flow.shared?sharedNodes(flow):''}
-      ${flow.slots?restoreTags(flow):junctions(flow,details)}
+      ${junctions(flow,details)}
       ${flow.tokens.map(t=>tokenNode(t,false,flow)+tokenNode(t,true,flow)).join('')}
-      ${flow.experts.map(expertNode).join('')}`;
+      ${flow.experts.map(expert=>expertNode(expert,flow)).join('')}`;
     const controls=svg.parentElement.querySelectorAll('[data-operation]');
+    const phaseFrames=svg.querySelectorAll('[data-phase-boundary]');
     const lines=svg.querySelectorAll('[data-edge]');
     const nodes=svg.querySelectorAll('[data-node]');
     const titles=svg.querySelectorAll('.split-title[data-info]');
@@ -402,6 +421,9 @@ const MoeDiagram = (() => {
 
     function highlight(trace,pinned) {
       const operation=operations.get(trace?.operation);
+      phaseFrames.forEach(frame=>{
+        frame.toggleAttribute('hidden',trace?.operation!==frame.dataset.phaseBoundary);
+      });
       controls.forEach(el=>{
         el.classList.toggle('matched',trace?.operation===el.dataset.operation);
         el.setAttribute('aria-pressed',pinned?.operation===el.dataset.operation);
@@ -409,11 +431,13 @@ const MoeDiagram = (() => {
       const single=edges.get(trace?.edge);
       const block=details.get(trace?.block);
       const selected=new Set(block?.rows || []);
+      const selectedBranches=new Set(block?.rows.flatMap(p=>p.branches.map(a=>a.id)) || []);
+      const inBlock=p=>selected.has(p) || p.branches.some(a=>selectedBranches.has(a.id));
       const matches=a=>(trace?.h==null || trace.h===a.head) && (trace?.t===a.t || trace?.e===a.e);
       const pathTokens=new Set();
       if (trace?.t!=null) pathTokens.add(trace.t);
       if (trace && (flow.margin || flow.shared)) for(const p of flow.packets) {
-        if (block?selected.has(p):p.branches.some(matches)) pathTokens.add(p.t);
+        if (block?inBlock(p):p.branches.some(matches)) pathTokens.add(p.t);
       }
       const ends=new Set(), rows=new Set();
       svg.classList.toggle('tracing',!!trace);
@@ -425,7 +449,7 @@ const MoeDiagram = (() => {
         else if (single) match=edge===single;
         else if (edge.tokens) match=edge.tokens.some(token=>token.t===trace?.t);
         else if (edge.t!=null) match=pathTokens.has(edge.t);
-        else if (block) match=edge.rows.some(p=>selected.has(p));
+        else if (block) match=edge.rows.some(inBlock);
         else if (trace) match=branch ? matches(branch) :
           edge.rows.some(p=>(p.t===trace.t && (trace.h==null || trace.h===p.head)) || p.branches.some(matches));
         line.classList.toggle('matched',match);
@@ -435,17 +459,21 @@ const MoeDiagram = (() => {
         if(!match || (edge.splitKey && !single && !operation && !(flow.hp && block))) return;
         ends.add(edge.from);
         ends.add(edge.to);
+        if (edge.kind==='add') ends.add(edge.id);
         if (edge.tokens && (operation || single)) {
           const prefix=edge.kind==='shared-in'?'in-':'out-';
           for (const {t} of edge.tokens) ends.add(flow.prefix+prefix+t);
         }
         if(branch) rows.add(branch.id);
+        else if (edge.kind==='sum') rows.add(edge.rows[0].key);
+        if(edge.kind==='local-sum') rows.add(edge.rows[0].partial.key);
       });
       nodes.forEach(node=>{
         const {node:key,token,expert,info}=node.dataset;
         const sameHead=trace?.h==null || +node.dataset.h===trace.h;
         const missed=flow.choice && token!=null && +token===trace?.t && flow.tokens[+token].hits===0;
-        const matched=missed || ends.has(key) || (expert!=null && sameHead && +expert===trace?.e);
+        const rowMatched=node.classList.contains('sum-row') && rows.has(node.dataset.row);
+        const matched=missed || rowMatched || ends.has(key) || (expert!=null && sameHead && +expert===trace?.e);
         node.classList.toggle('matched',matched);
         if (token!=null) node.setAttribute('aria-pressed',sameHead && +token===pinned?.t);
         if (expert!=null) node.setAttribute('aria-pressed',sameHead && +expert===pinned?.e);
@@ -454,7 +482,7 @@ const MoeDiagram = (() => {
       rowLabels.forEach(label=>label.classList.toggle('selected-row',rows.has(label.dataset.row)));
       titles.forEach(title=>{
         const key=title.dataset.info;
-        const match=!!trace && !single && details.get(key).rows.some(p=>selected.has(p) || p.branches.some(matches));
+        const match=!!trace && !single && details.get(key).rows.some(p=>inBlock(p) || p.branches.some(matches));
         title.classList.toggle('matched',match);
         title.setAttribute('aria-pressed',key===pinned?.block);
       });
@@ -474,9 +502,13 @@ const MoeDiagram = (() => {
       return closest;
     }
     // The code inspector uses exactly the peer counts rendered by the diagram.
-    const splitSizes=Array.from({length:c.ranks},()=>[]);
-    for(const {src,dst,rows} of flow.splits) splitSizes[src][dst]=rows.length;
-    return {highlight,details,edges,edgeAt,operations,splitSizes};
+    const sizes=splits=>{
+      const matrix=Array.from({length:c.ranks},()=>[]);
+      for(const {src,dst,rows} of splits) matrix[src][dst]=rows.length;
+      return matrix;
+    };
+    return {highlight,details,edges,edgeAt,operations,
+      splitSizes:sizes(flow.splits),returnSplitSizes:sizes(flow.returnSplits || [])};
 
   }
 

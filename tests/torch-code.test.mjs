@@ -13,7 +13,7 @@ test('the runnable example is the script exported for seed 42',()=>{
   assert.equal(source,file);
   assert.match(command,/--nproc-per-node=2 moe_forward.py/);
   assert.match(stages.get('send-split').source,/input_split_sizes=send/);
-  assert.match(stages.get('return-split').source,/input_split_sizes=recv/);
+  assert.match(stages.get('return-split').source,/output_split_sizes=return_recv,\s+input_split_sizes=return_send/);
 });
 
 test('All-to-All keeps routing weights aligned and uses the same expert code as DeepEP',()=>{
@@ -24,10 +24,15 @@ test('All-to-All keeps routing weights aligned and uses the same expert code as 
   assert.match(stages.get('permute').source,/row_weights = recv_w\[perm\]/);
   assert.equal(stages.get('experts').source,deep.stages.get('experts').source);
   assert.match(stages.get('experts').source,/expert_y\.float\(\) \* row_weights\[:, None\]/);
-  assert.match(stages.get('unpermute').source,/send_y = weighted\[perm\.argsort\(\)\]/);
-  assert.match(stages.get('restore').source,/restored = returned\[order\.argsort\(\)\]/);
-  assert.match(stages.get('sum').source,/restored\.float\(\)\.sum\(dim=1\)/);
-  assert.doesNotMatch(stages.get('combine').source,/\*|\bweights\[|row_weights|weighted =/);
+  assert.match(stages.get('send-split').source,/all_to_all_single\(recv_tokens, send_tokens/);
+  const localSum=stages.get('local-sum').source;
+  assert.match(localSum,/row_keys = \(owners \* N \+ recv_tokens\)\[perm\]/);
+  assert.match(localSum,/return_keys, group = row_keys\.unique\(sorted=True, return_inverse=True\)/);
+  assert.match(localSum,/return_send = torch\.bincount\(return_keys \/\/ N, minlength=EP\)/);
+  assert.match(localSum,/return_recv = torch\.bincount\(expected_keys \/\/ N, minlength=EP\)/);
+  assert.match(localSum,/partial\.index_add_\(0, group, weighted\.float\(\)\)/);
+  assert.match(stages.get('unpermute-sum').source,/out\.index_add_\(0, expected_keys % N, returned\.float\(\)\)/);
+  assert.doesNotMatch(stages.get('combine').source,/\bweights\[|row_weights|weighted =/);
 });
 
 test('both heads use their own live expert IDs and normalized weights',()=>{
@@ -40,8 +45,8 @@ test('both heads use their own live expert IDs and normalized weights',()=>{
   assert.match(source,/# Head 1\s+\[\[7,2\]/);
   assert.match(source,/# Head 1\s+\[\[0.75,0.25\]/);
   assert.match(source,/head = rank \* LOCAL_HEADS \+ i/);
-  assert.match(stages.get('reorder').source,/ids = EXPERT_IDS\[head\]\.reshape\(HEAD_PARALLEL \* N, K\)/);
-  assert.match(stages.get('reorder').source,/weights = WEIGHTS\[head\]\.reshape\(HEAD_PARALLEL \* N, K\)/);
+  assert.match(stages.get('permute').source,/ids = EXPERT_IDS\[head\]\.reshape\(HEAD_PARALLEL \* N, K\)/);
+  assert.match(stages.get('permute').source,/weights = WEIGHTS\[head\]\.reshape\(HEAD_PARALLEL \* N, K\)/);
   assert.match(stages.get('project').source,/\.view\(N, HEADS, HEAD_DIM\)/);
   assert.match(stages.get('experts').source,/seed = 100 \+ e \+ head \* EXPERTS/);
 });
@@ -53,11 +58,11 @@ test('Head Parallel exports every head in source order and keeps one collective 
     assert.ok(source.includes(`HEADS = ${heads}\n`));
     assert.ok(source.includes(`HEAD_PARALLEL, EXPERTS, N, K = ${ranks}, 8, 4, 2`));
     assert.equal(stages.get('router').source.match(/# Head \d+/g).length,2*heads);
-    const reorder=stages.get('reorder');
-    assert.equal(reorder.title,'Reorder');
-    assert.match(reorder.source,/order = ids\.flatten\(\)\.argsort\(stable=True\)/);
-    assert.match(reorder.source,/batch = x\[order \/\/ K\]/);
-    assert.match(reorder.source,/row_weights = weights\.flatten\(\)\[order\]/);
+    const permute=stages.get('permute');
+    assert.equal(permute.title,'Gather by expert');
+    assert.match(permute.source,/order = ids\.flatten\(\)\.argsort\(stable=True\)/);
+    assert.match(permute.source,/batch = x\[order \/\/ K\]/);
+    assert.match(permute.source,/row_weights = weights\.flatten\(\)\[order\]/);
     assert.match(source,/LOCAL_HEADS = HEADS \/\/ HEAD_PARALLEL/);
     assert.match(source,/head = rank \* LOCAL_HEADS \+ i/);
     assert.doesNotMatch(source,/DeepEP|\bEP\b|\bHP\b/);
@@ -72,55 +77,69 @@ test('Head Parallel exports every head in source order and keeps one collective 
 });
 
 test('every MoE type applies routing weights only in Experts across all backends',()=>{
-  for(const type of ['standard','latent','multi-latent','facet'])
+  for(const type of ['standard','latent','multi-latent'])
   for(const ranks of [1,2])
-  for(const backend of (type==='multi-latent'?['hp']:ranks===1?['local']:type==='facet'?['facet']:['a2a','deepep'])) {
+  for(const backend of (type==='multi-latent'?['hp']:ranks===1?['local']:['a2a','deepep','allgather'])) {
     const c={...base,type,backend,ranks};
-    const {stages,source,command,weightStage}=build(c);
+    const {stages,source,command}=build(c);
     const expected=['router','experts'];
-    if (type!=='standard' && type!=='facet') expected.push('project','reconstruct');
+    if (type!=='standard') expected.push('project','reconstruct');
     if (backend==='hp') {
       assert.doesNotMatch(source,/\bEP\b|DeepEP|input_split_sizes|recv_counts/);
     }
     if (ranks===1) {
-      expected.push('reorder','restore','sum');
+      expected.push('permute','unpermute-sum');
       assert.equal(command,'python moe_forward.py');
-      assert.doesNotMatch(source,/dist\.|all_to_all|permute/i);
+      assert.doesNotMatch(source,/dist\.|all_to_all/);
     } else if (backend==='hp') {
-      expected.push('reorder','restore','sum','head-send','head-return');
+      expected.push('permute','unpermute-sum','head-send','head-return');
       assert.equal(source.match(/dist\.all_to_all_single/g).length,2);
       assert.match(stages.get('head-send').source,/dist\.all_to_all_single\(received, parts\)/);
       assert.match(stages.get('head-return').source,/dist\.all_to_all_single\(returned, outgoing\)/);
       assert.match(stages.get('reconstruct').source,/returned\.transpose\(0, 1\)\.reshape\(N, WIDTH\)/);
     } else {
       expected.push('dispatch','combine');
-      if (backend==='facet') expected.push('gather','expand','reduce','scatter');
-      if (backend==='a2a') expected.push('reorder','send-split','permute','unpermute','return-split','restore','sum');
+      if (backend==='allgather') expected.push('gather','gather-metadata','permute','unpermute-sum','scatter');
+      if (backend==='a2a') expected.push('reorder','send-split','permute','local-sum','return-split','unpermute-sum');
     }
     assert.deepEqual([...stages.keys()].sort(),expected.sort());
-    assert.equal(weightStage,'experts');
     assert.equal(source.match(/^ +weighted = /gm).length,1);
     assert.match(stages.get('experts').source,/weighted = \(expert_y\.float\(\) \* row_weights\[:, None\]\)/);
-    for (const key of ['sum','reduce','combine']) {
+    for (const key of ['unpermute-sum','combine']) {
       if (stages.has(key)) assert.doesNotMatch(stages.get(key).source,/weighted =|row_weights|\bweights\[|expert_y/);
     }
     if (ranks===1 || backend==='hp') {
-      assert.match(stages.get('reorder').source,/row_weights = weights\.flatten\(\)\[order\]/);
-      assert.equal(stages.get('sum').title,'Sum');
-      assert.equal(stages.get('restore').title,'Un-reorder');
-      assert.match(stages.get('restore').source,/restored = weighted\[order\.argsort\(\)\]/);
+      assert.equal(stages.get('permute').title,'Gather by expert');
+      assert.match(stages.get('permute').source,/row_weights = weights\.flatten\(\)\[order\]/);
       assert.doesNotMatch(source,/index_add_/);
-    }
-    if (stages.has('reorder')) {
-      const restore=stages.get('restore');
-      assert.match(restore.title,/Un-reorder$/);
-      assert.match(restore.source,backend==='hp'?/\.view\(HEAD_PARALLEL \* N, K, HEAD_DIM\)/:/\.view\(N, K, D\)/);
-      assert.match(stages.get('sum').source,/restored\.float\(\)\.sum\(dim=1\)/);
+      const output=stages.get('unpermute-sum');
+      assert.equal(output.title,'Gather by token + Sum');
+      assert.match(output.source,/# Restore route order\b[\s\S]+restored = weighted\[order\.argsort\(\)\]/);
+      assert.match(output.source,backend==='hp'?/\.view\(HEAD_PARALLEL \* N, K, HEAD_DIM\)/:/\.view\(N, K, D\)/);
+      assert.match(output.source,/# Sum by token\b[\s\S]+restored\.float\(\)\.sum\(dim=1\)/);
       assert.match(source,/restored = [^\n]+\n[\s\S]*return restored\.float\(\)\.sum\(dim=1\)/);
     }
-    if (backend==='facet') {
-      assert.match(stages.get('expand').source,/row_weights = all_w\[row, slot\]/);
-      assert.match(stages.get('reduce').source,/partial\.index_add_\(0, row, weighted\)/);
+    if (backend==='a2a') {
+      assert.equal(stages.get('reorder').title,'Dispatch / Gather by expert (send)');
+      assert.equal(stages.get('permute').title,'Dispatch / Gather by expert (receive)');
+      assert.equal(stages.get('local-sum').title,'Gather by token + Sum');
+      assert.equal(stages.get('unpermute-sum').title,'Gather by token + Sum');
+    }
+    if (backend==='allgather') {
+      assert.equal(stages.get('permute').title,'Gather by expert');
+      assert.equal(stages.get('gather').title,'AllGather');
+      assert.equal(stages.get('scatter').title,'ReduceScatter');
+      assert.match(stages.get('gather').source,/all_x = gather\(x\)/);
+      assert.match(stages.get('gather-metadata').source,/all_ids = gather\(ids\)\s*#[^\n]*\nall_w = gather\(weights\)/);
+      assert.match(stages.get('permute').source,/batch = all_x\[row\]/);
+      assert.match(stages.get('experts').source,/parts = batch\.split\(counts\.tolist\(\)\)/);
+      assert.doesNotMatch(stages.get('experts').source,/dist\.|\bgather\(/);
+      assert.equal(stages.get('unpermute-sum').title,'Gather by token + Sum');
+      assert.match(stages.get('unpermute-sum').source,/partial\.index_add_\(0, row, weighted\)/);
+      const dispatch=stages.get('dispatch').source;
+      assert.match(dispatch,/# AllGather\b[\s\S]+# Router \/ Routing metadata AllGather\b[\s\S]+# Gather by expert\b/);
+      const combine=stages.get('combine').source;
+      assert.match(combine,/# Gather by token \+ Sum\b[\s\S]+# ReduceScatter\b/);
     }
     assert.doesNotMatch(source,/undefined|NaN|^\s*\.\.\.\s*$/m);
   }
@@ -129,7 +148,7 @@ test('every MoE type applies routing weights only in Experts across all backends
 test('the shared expert runs once at full width outside routing and head parallelism',()=>{
   assert.match(build(base).source,/^# MoE Scope \| All-to-All \|/);
   for (const [type,mode] of [['standard','a2a'],['standard','deepep'],['latent','a2a'],['latent','deepep'],
-    ['multi-latent','hp'],['facet','facet']]) for (const ranks of [1,2]) {
+    ['multi-latent','hp'],['standard','allgather']]) for (const ranks of [1,2]) {
     const hp=mode==='hp', backend=!hp && ranks===1?'local':mode;
     const c={...base,type,backend,ranks,heads:4};
     const plain=build(c);

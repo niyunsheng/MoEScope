@@ -3,7 +3,11 @@ const MoeModel = (() => {
 
   const defaultSeed = 42;
   const defaultHeads = 2;
-  const defaultCapacity = 1;
+  const defaultSlots = {topk:2,capacity:2};
+  const localStageNames = {
+    gather:'Gather by expert',
+    gatherSum:'Gather by token + Sum'
+  };
   const headCount = c => c.type==='multi-latent' ? (c.heads ?? defaultHeads) : 1;
   function headsPerRank(c) {
     const count=headCount(c);
@@ -13,6 +17,12 @@ const MoeModel = (() => {
   }
   const headRank = (c,head) => Math.floor(head/headsPerRank(c));
   const headSuffix = head => '⁰¹²³⁴⁵⁶⁷'[head];
+  const summedToken = label => `Σ ${label}`;
+  function routingMode({type,ranks,backend}) {
+    if (type==='multi-latent') return 'hp';
+    if (ranks===1) return 'local';
+    return backend==='deepep' || backend==='allgather'?backend:'a2a';
+  }
 
   const defaultExperts = type => type==='multi-latent' ? 4 : 8;
   const expertOptions = type => type==='multi-latent' ? [2,4] : [4,8,12,16];
@@ -36,21 +46,26 @@ const MoeModel = (() => {
     };
   }
 
-  // Compute probabilities across experts first. Each expert then competes
-  // for tokens across the full EP group, retaining the original gate values.
-  function choiceLogits(c,seed=defaultSeed) {
-    const random=generator(seed);
-    return Array.from({length:c.tokens},()=>Array.from({length:c.experts},()=>
-      Number((4*random()-2).toFixed(6))));
+  // One editor row per token, or per expert when the selection is reversed.
+  function routerShape({type,experts,tokens}) {
+    return type==='expert-choice'
+      ? {byExpert:true,rows:experts,limit:tokens,id:'t',parameter:'capacity'}
+      : {byExpert:false,rows:tokens,limit:experts,id:'e',parameter:'topk'};
   }
+  const sameRow=(a,b)=>a.length===b.length && a.every(({e,t,w},j)=>
+    e===b[j].e && t===b[j].t && w===b[j].w);
 
-  function expertChoices(c,preset,seed) {
-    const scores=choiceLogits(c,seed).map(row=>{
+  // Softmax across experts, then select tokens across the full EP group.
+  function expertChoices(c,preset='random',seed=defaultSeed) {
+    const random=generator(seed);
+    const logits=Array.from({length:c.tokens},()=>Array.from({length:c.experts},()=>
+      Number((4*random()-2).toFixed(6))));
+    const scores=logits.map(row=>{
       const exp=row.map(Math.exp), sum=exp.reduce((a,b)=>a+b,0);
       return exp.map(x=>x/sum);
     });
     const n=c.tokens/c.ranks, local=c.experts/c.ranks;
-    return Array.from({length:c.experts},(_,e)=>{
+    const picks=Array.from({length:c.experts},(_,e)=>{
       let ids;
       if (preset==='random') {
         ids=scores.map((_,t)=>t).sort((a,b)=>scores[b][e]-scores[a][e]).slice(0,c.k);
@@ -64,6 +79,7 @@ const MoeModel = (() => {
       }
       return ids.map(t=>({t,w:Number(scores[t][e].toFixed(6))}));
     });
+    return {logits,picks};
   }
 
   // The editor is expert-major. The forward pass uses variable-length
@@ -75,25 +91,36 @@ const MoeModel = (() => {
     return rows;
   }
 
-  function validateEditor(rows,c) {
-    if (c.type!=='expert-choice') return validateRoutes(rows,c);
-    if (rows.length!==c.experts || c.k<1 || c.k>c.tokens) throw new Error('Invalid expert capacity.');
+  // Convert the editor to token-major routes. Only token choice normalizes
+  // selected weights. Expert Choice keeps each affinity at its original scale.
+  function validateRoutes(rows,c) {
+    const {byExpert,rows:count,id,limit}=routerShape(c);
+    if (rows.length!==count || c.k<1 || c.k>limit) throw new Error('Invalid routing dimensions.');
     const routes=Array.from({length:c.tokens},()=>[]);
-    rows.forEach((row,e)=>{
-      if (row.length!==c.k || new Set(row.map(a=>a.t)).size!==c.k)
-        throw new Error(`E${e} must select ${c.k} distinct tokens.`);
-      row.forEach(({t,w},pick)=>{
-        if (!Number.isInteger(t) || t<0 || t>=c.tokens) throw new Error(`E${e} needs token IDs 0–${c.tokens-1}.`);
-        if (!Number.isFinite(w) || w<0 || w>1) throw new Error(`E${e} needs weights between 0 and 1.`);
-        routes[t].push({e,w,pick});
-      });
+    rows.forEach((row,i)=>{
+      const owner=(byExpert?'E':'t')+i, target=byExpert?'token':'expert';
+      if (row.length!==c.k || new Set(row.map(a=>a[id])).size!==c.k)
+        throw new Error(`${owner} must select ${c.k} distinct ${target}s.`);
+      for (const a of row) {
+        if (!Number.isInteger(a[id]) || a[id]<0 || a[id]>=limit ||
+            !Number.isFinite(a.w) || a.w<0 || (byExpert && a.w>1))
+          throw new Error(`${owner} has an invalid ${target} ID or weight.`);
+      }
+      if (byExpert) {
+        row.forEach(({t,w},pick)=>routes[t].push({e:i,w,pick}));
+        return;
+      }
+      const sum=row.reduce((s,x)=>s+x.w,0);
+      if (!Number.isFinite(sum) || sum<=0) throw new Error(`${owner} must have a positive total routing weight.`);
+      // Keep untouched seeded rows stable when editing another token.
+      const scale=Math.abs(sum-1)<=row.length*Number.EPSILON ? 1 : sum;
+      routes[i]=row.map(({e,w})=>({e,w:w/scale}));
     });
     return routes;
   }
 
-
   function routesFor(c, preset = 'random', seed = defaultSeed, head = 0) {
-    if (c.type==='expert-choice') return validateEditor(expertChoices(c,preset,seed),c);
+    if (c.type==='expert-choice') return validateRoutes(expertChoices(c,preset,seed).picks,c);
     if (c.k>c.experts) throw new RangeError('Top-k cannot exceed the number of experts.');
     // Give each head a repeatable stream without changing earlier heads when more are added.
     const random = generator(head===0 ? seed : (seed ^ Math.imul(head,0x9e3779b9)) >>> 0);
@@ -127,18 +154,7 @@ const MoeModel = (() => {
     }
     return routes;
   }
-  function validateRoutes(routes,c) {
-    if(routes.length !== c.tokens) throw new Error('Token count does not match.');
-    return routes.map((row,t)=>{
-      if(row.length !== c.k || new Set(row.map(x=>x.e)).size !== c.k) throw new Error(`t${t} must select ${c.k} distinct experts.`);
-      if(row.some(x=>!Number.isInteger(x.e)||x.e<0||x.e>=c.experts||!Number.isFinite(x.w)||x.w<0)) throw new Error(`t${t} has an invalid expert ID or weight.`);
-      const sum=row.reduce((s,x)=>s+x.w,0);
-      if(!Number.isFinite(sum)||sum<=0) throw new Error(`t${t} must have a positive total routing weight.`);
-      // Keep untouched seeded rows stable when editing another token.
-      const scale=Math.abs(sum-1)<=row.length*Number.EPSILON ? 1 : sum;
-      return row.map(x=>({e:x.e,w:x.w/scale}));
-    });
-  }
+
   function assignments(c,routes) {
     if (c.type==='multi-latent') {
       if (routes.length!==headCount(c) || routes.some(table=>table.length!==c.tokens))
@@ -152,12 +168,12 @@ const MoeModel = (() => {
   // Each payload is sent once. Its branches share the wire path in DeepEP mode.
   function payloads(c, assignments) {
     const groups = new Map();
-    const hp=c.type==='multi-latent';
+    const mode=routingMode(c), hp=mode==='hp';
     // In HP each head receives one sub-token before its local routing decision.
-    const grouped=!hp && c.ranks>1 && (c.backend==='deepep' || c.backend==='facet');
-    // FacetMoE's logical AllGather is independent of the routing decisions.
+    const grouped=mode==='deepep' || mode==='allgather';
+    // AllGather sends the same activation rows regardless of routing decisions.
     // Even a rank with no contributing expert receives the token.
-    if (grouped && c.backend==='facet') {
+    if (mode==='allgather') {
       for (let t=0;t<c.tokens;t++) for(let dst=0;dst<c.ranks;dst++){
         const src=Math.floor(t/(c.tokens/c.ranks));
         const key=`${t}@${dst}`;
@@ -175,9 +191,9 @@ const MoeModel = (() => {
   }
 
   return {
-    defaultSeed, defaultExperts, defaultCapacity, expertOptions, topKOptions, rankOptions,
-    choiceLogits, editorRows, validateEditor,
-    headCount, headsPerRank, headRank, headSuffix, routesFor, validateRoutes, assignments, payloads
+    defaultSeed, defaultExperts, defaultSlots, localStageNames, expertOptions, topKOptions, rankOptions,
+    routerShape, expertChoices, editorRows, sameRow,
+    headCount, headsPerRank, headRank, headSuffix, summedToken, routingMode, routesFor, validateRoutes, assignments, payloads
   };
 })();
 

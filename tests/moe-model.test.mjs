@@ -4,7 +4,7 @@ import model from '../model.js';
 import flow from '../flow.js';
 import exchange from '../exchange.js';
 const {rankOptions, routesFor, validateRoutes, defaultSeed} = model;
-const {makeFlow, top, columns, gap, connections, curveDistanceSquared} = flow;
+const {makeFlow, top, columns, gap, connections, curveDistanceSquared, forkX, mergeX, returnX} = flow;
 const base={ranks:2,tokens:8,experts:8,k:2,backend:'a2a'};
 
 function peerRows(packets,ranks) {
@@ -28,7 +28,7 @@ test('EP options include every positive divisor of the selected expert count',()
 test('Multi-head LatentMoE offers two or four experts per head and limits Top-k to the available experts',()=>{
   assert.deepEqual(model.expertOptions('multi-latent'),[2,4]);
   assert.deepEqual(model.topKOptions(2),[1,2]);
-  for(const type of ['standard','latent','facet']) assert.deepEqual(model.expertOptions(type),[4,8,12,16]);
+  for(const type of ['standard','expert-choice','latent']) assert.deepEqual(model.expertOptions(type),[4,8,12,16]);
   for(const n of [4,8,12,16]) assert.deepEqual(model.topKOptions(n),[1,2,3,4]);
   assert.throws(()=>routesFor({...base,experts:2,k:3}),/Top-k/);
 });
@@ -67,7 +67,7 @@ test('one seed replays both expert IDs and routing weights independently of the 
   const sample=routesFor(base,'random',42);
   assert.deepEqual(sample[0],[{e:4,w:0.686},{e:0,w:0.314}]);
   assert.notDeepEqual(weights(sample),weights(routesFor(base,'random',43)));
-  for (const backend of ['a2a','deepep','facet','local']) {
+  for (const backend of ['a2a','deepep','allgather','local']) {
     const ranks=backend==='local'?1:2;
     assert.deepEqual(routesFor({...base,backend,ranks},'random',42),sample);
   }
@@ -86,8 +86,8 @@ test('fixed routing presets change only their weights and share the random prese
     else assert.ok(rows.every(row=>row[0].w===1));
   }
 });
-test('EP=1 restores each weighted expert row to its Top-k slot before summing',()=>{
-  for(const backend of ['a2a','deepep','facet','local']) for(const experts of [4,8,12,16])
+test('EP=1 connects each weighted expert row directly to its token sum',()=>{
+  for(const backend of ['a2a','deepep','allgather','local']) for(const experts of [4,8,12,16])
   for(const k of [1,2,3,4]) for(const preset of ['hot','random']) {
     const c={...base,ranks:1,tokens:4,backend,experts,k};
     const routes=routesFor(c,preset,42);
@@ -95,69 +95,60 @@ test('EP=1 restores each weighted expert row to its Top-k slot before summing',(
     assert.ok(f.localOnly);
     assert.equal(f.splits.length,0);
     assert.equal(f.packets.length,c.tokens*k);
-    assert.ok(f.packets.every(p=>!p.junction && p.send==null && p.receive==null && p.branches.every(a=>Number.isFinite(a.slotY))));
+    assert.ok(f.packets.every(p=>!p.junction && p.send==null && p.receive==null));
     assert.equal(remoteRows(f.packets),0);
     assert.ok(edges.every(e=>!e.remote));
-    const kinds=['reorder','expert-in','expert-out','restore','sum'];
+    const kinds=['reorder','expert-in','expert-out','sum'];
     assert.equal(edges.length,kinds.length*c.tokens*k);
     for(const kind of kinds) assert.equal(edges.filter(e=>e.kind===kind).length,c.tokens*k);
     const order=f.experts.flatMap(expert=>expert.members.map(a=>[a.e,a.t]));
     assert.deepEqual(order,routes.flatMap((row,t)=>row.map(a=>[a.e,t])).sort((a,b)=>a[0]-b[0]));
     for(const {t,y} of f.tokens) for(const {e,w} of routes[t]) {
       const reorder=edges.find(edge=>edge.id===`reorder-${t}-${e}`);
-      const undo=edges.find(edge=>edge.id===`restore-${t}-${e}`);
       const sum=edges.find(edge=>edge.id===`sum-${t}-${e}`);
       assert.deepEqual([reorder.from,reorder.to,reorder.y1,reorder.y2],['in-'+t,'bi-'+e,y,reorder.branch.batchY]);
-      const slot='restore-'+reorder.branch.id;
-      assert.deepEqual([undo.from,undo.to,undo.y1,undo.y2],['bo-'+e,slot,reorder.branch.batchY,reorder.branch.slotY]);
-      assert.deepEqual([sum.from,sum.to,sum.y1,sum.y2],[slot,'out-'+t,undo.y2,y]);
+      assert.deepEqual([sum.from,sum.to,sum.y1,sum.y2],['bo-'+e,'out-'+t,reorder.branch.batchY,y]);
+      assert.deepEqual([sum.x1,sum.x2],[gap(5).left,gap(8).right]);
       assert.equal(sum.branch.w,w);
     }
   }
 });
 
-test('Un-reorder recovers token-major Top-k order in the right rank or head, then Sum joins the slots',()=>{
-  for (const [type,ranks,heads] of [['standard',1,1],['standard',2,1],['latent',2,1],['multi-latent',1,2],['multi-latent',2,4],['multi-latent',8,8]])
+test('Every selected expert contributes exactly one row to its token sum in local MoE and LatentMoE',()=>{
+  for (const type of ['standard','latent'])
   for (const k of [1,2,3,4]) for (const n of [1,4,16]) {
-    const c={...base,type,heads,ranks,k,tokens:n*ranks};
-    const tables=Array.from({length:heads},(_,h)=>routesFor(c,'random',42,h));
-    const f=makeFlow(c,heads>1?tables:tables[0]);
+    const c={...base,type,ranks:1,k,tokens:n};
+    const routes=routesFor(c,'random',42);
+    const f=makeFlow(c,routes);
     const edges=connections(f);
-    const undo=edges.filter(e=>e.kind==='restore').sort((a,b)=>a.y2-b.y2);
-    const sums=new Map(edges.filter(e=>e.kind==='sum').map(e=>[e.from,e]));
-    const expected=tables.flatMap((table,h)=>table.flatMap((row,t)=>row.map(({e,w},j)=>[h,t,j,e,w])));
-    assert.equal(undo.length,expected.length);
-    assert.equal(sums.size,expected.length);
-    for(const [i,edge] of undo.entries()) {
-      const a=edge.branch, sum=sums.get(edge.to);
-      assert.deepEqual([a.head??0,a.t,a.j,a.e,a.w],expected[i]);
-      assert.equal(edge.remote,false);
+    const sums=edges.filter(e=>e.kind==='sum').sort((a,b)=>a.branch.t-b.branch.t || a.branch.j-b.branch.j);
+    const expected=routes.flatMap((row,t)=>row.map(({e,w},j)=>[t,j,e,w]));
+    assert.equal(sums.length,expected.length);
+    for (const [i,sum] of sums.entries()) {
+      const a=sum.branch;
+      assert.deepEqual([a.t,a.j,a.e,a.w],expected[i]);
       assert.equal(sum.remote,false);
-      assert.equal(sum.branch,a);
-      assert.equal(sum.y1,edge.y2);
-      assert.equal(sum.to,'out-'+(f.hp?a.head+'-':'')+a.t);
-      assert.equal(sum.y2,f.hp?edge.rows[0].receive:f.tokens[a.t].y);
-      assert.equal(Math.floor((edge.y2-top)/f.lane),f.hp?a.head:a.src);
-      assert.ok(edge.x1<edge.x2 && edge.x2<sum.x1 && sum.x1<sum.x2);
-      if (i) assert.ok(edge.y2-undo[i-1].y2>=16);
+      assert.equal(sum.from,'bo-'+a.e);
+      assert.equal(sum.y1,a.batchY);
+      assert.equal(sum.to,'out-'+a.t);
+      assert.equal(sum.y2,f.tokens[a.t].y);
+      assert.equal(Math.floor((sum.y2-top)/f.lane),a.src);
     }
   }
 });
 
-test('standard operations connect the two buffers on either side of the labeled gap',()=>{
+test('All-to-All connects the expert rows through local aggregation to the token owners',()=>{
   const f=makeFlow(base,reference);
   const edges=connections(f);
-  const phases=['reorder','send-split','permute','expert-in','expert-out','unpermute','return-split','restore','sum'];
+  const phases=['reorder','send-split','permute','expert-in','expert-out','local-sum','return-split','sum'];
   assert.deepEqual(new Set(edges.map(e=>e.kind)),new Set(phases));
   assert.equal(new Set(edges.map(e=>e.id)).size,edges.length);
-  for(const [index,kind] of phases.entries()) {
+  for(const kind of phases) {
     const matches=edges.filter(e=>e.kind===kind);
-    assert.equal(matches.length,kind.endsWith('split')?4:base.tokens*base.k);
-    const i=index<4?index+1:index;
-    const {left,mid,right}=gap(i);
-    assert.ok(columns[i-1]<left && left<mid && mid<right && right<columns[i]);
+    const counts={'send-split':4,'return-split':4,sum:13};
+    assert.equal(matches.length,counts[kind]??base.tokens*base.k);
     for(const edge of matches) {
-      assert.ok(edge.x1>=left && edge.x2<=right && edge.x1<edge.x2);
+      assert.ok(edge.x1<edge.x2);
       assert.notEqual(edge.from,edge.to);
       if(edge.branch) assert.equal(edge.remote,false);
     }
@@ -169,28 +160,65 @@ test('standard operations connect the two buffers on either side of the labeled 
   assert.equal(branch('permute').to,branch('expert-in').from);
   assert.equal(branch('expert-in').to,'expert-7');
   assert.equal(branch('expert-out').from,'expert-7');
-  assert.equal(branch('expert-out').to,branch('unpermute').from);
-  assert.equal(branch('unpermute').to,'c0-1-7-before');
-  assert.equal(branch('restore').from,'c0-1-7-after');
-  assert.equal(branch('restore').to,branch('sum').from);
-  assert.equal(branch('sum').to,'out-1');
+  const sum=branch('local-sum');
+  const other=edges.find(e=>e.kind==='local-sum' && e.branch.id==='1-5');
+  const partial=sum.rows[0].partial;
+  const scatter=edges.find(e=>e.kind==='sum' && e.rows[0]===partial);
+  assert.equal(branch('expert-out').to,sum.from);
+  assert.deepEqual([other.to,other.x2,other.y2],[sum.to,sum.x2,sum.y2]);
+  assert.deepEqual([sum.x2,sum.y2],[returnX.send-returnX.half,partial.send]);
+  assert.equal(sum.to,'c1-0-tokens-before');
+  assert.deepEqual(partial.branches.map(a=>a.e),[5,7]);
+  assert.equal(scatter.from,'c1-0-tokens-after');
+  assert.equal(scatter.to,'out-1');
 });
+test('the communication stages leave equal horizontal wire spans between buffers',()=>{
+  const allToAll=[
+    [['reorder'],['send-split'],['permute'],['local-sum'],['return-split'],['sum']]
+  ];
+  const allGather=[
+    [['dispatch'],['permute']],
+    [['reduce'],['combine']]
+  ];
+  const headParallel=[
+    [['project'],['head-send'],['reorder']],
+    [['sum'],['head-return'],['reconstruct']]
+  ];
+  const localHeads=headParallel.map(group=>group.filter((_,i)=>i!==1));
+  for (const [config,groups] of [
+    [base,allToAll],
+    [{...base,backend:'allgather'},allGather],
+    [{...base,type:'multi-latent',heads:2},headParallel],
+    [{...base,type:'multi-latent',heads:2,ranks:1},localHeads]
+  ]) {
+    const routes=config.type==='multi-latent'?
+      Array.from({length:config.heads},(_,head)=>routesFor(config,'random',42,head)):routesFor(config,'random');
+    const edges=connections(makeFlow(config,routes));
+    for (const group of groups) {
+      const widths=group.map(([first,last=first])=>
+        edges.find(edge=>edge.kind===last).x2-edges.find(edge=>edge.kind===first).x1);
+      assert.ok(widths[0]>0);
+      for (const width of widths) assert.ok(Math.abs(width-widths[0])<1e-9,JSON.stringify(group));
+    }
+  }
+});
+
 test('an exchange line connects the same whole split in both frames, skipping empty splits',()=>{
   for (const ranks of [2,4]) for (const preset of ['hot','local','random']) {
     const c={...base,ranks};
     const f=makeFlow(c,routesFor(c,preset));
-    const links=connections(f).filter(e=>!e.branch);
-    assert.equal(links.length,2*f.splits.filter(s=>s.rows.length).length);
+    const links=connections(f).filter(e=>e.splitKey);
+    assert.equal(links.length,[...f.splits,...f.returnSplits].filter(s=>s.rows.length).length);
     for(const link of links) {
-      const split=f.splits.find(s=>s.rows===link.rows);
-      assert.ok(split.rows.length);
       const reverse=link.kind==='return-split';
+      const split=(reverse?f.returnSplits:f.splits).find(s=>s.rows===link.rows);
+      assert.ok(split.rows.length);
       const key=(reverse?'c':'d')+split.key;
       assert.equal(link.from,key+'-before');
       assert.equal(link.to,key+'-after');
       assert.equal(link.remote,split.src!==split.dst);
-      assert.equal(link.y1,(reverse?split.receive:split.send)+split.height/2);
-      assert.equal(link.y2,(reverse?split.send:split.receive)+split.height/2);
+      assert.equal(link.y1,split.send+split.height/2);
+      assert.equal(link.y2,split.receive+split.height/2);
     }
   }
 });
@@ -282,7 +310,7 @@ test('DeepEP junctions stay on the expert rank and line counts match traffic',()
   }
 });
 test('LatentMoE keeps the full EP path between its outer token rows',()=>{
-  for(const backend of ['a2a','deepep']) {
+  for(const backend of ['a2a','deepep','allgather']) {
     const c={...base,type:'latent',backend};
     const f=makeFlow(c,reference), edges=connections(f);
     const inner=connections(makeFlow({...base,backend},reference));
@@ -364,8 +392,17 @@ test('Head Parallel sends equal sub-token blocks before local routing and return
         assert.equal(back.remote,send.remote);
         assert.deepEqual([send.y1,send.y2],[back.y2,back.y1]);
       }
-      for(const kind of ['reorder','expert-in','expert-out','restore','sum']) {
+      for(const kind of ['reorder','expert-in','expert-out','sum']) {
         assert.equal(edges.filter(e=>e.kind===kind).length,heads*c.tokens*k);
+      }
+      assert.ok(edges.every(edge=>edge.kind!=='restore'));
+      for (const {branch,rows,from,to,x1,x2,y1,y2,remote} of edges.filter(edge=>edge.kind==='sum')) {
+        const [packet]=rows;
+        assert.equal(from,`bo-${packet.head}-${branch.e}`);
+        assert.equal(to,'out-'+packet.key);
+        assert.deepEqual([x1,y1],[gap(5).left,branch.batchY]);
+        assert.deepEqual([x2,y2],[f.headX.summed-f.headX.half,packet.receive]);
+        assert.equal(remote,false);
       }
       for(const expert of f.experts) {
         assert.equal(expert.rank,Math.floor(expert.head/local));
@@ -381,17 +418,33 @@ test('Head Parallel sends equal sub-token blocks before local routing and return
   }
 });
 
-test('FacetMoE gathers every token on every rank and returns a contribution even without a local expert',()=>{
+test('AllGather receives every token on every rank and returns a contribution even without a local expert',()=>{
   for (const ranks of rankOptions(12).filter(r=>r>1)) {
-    const c={...base,experts:12,ranks,tokens:ranks*4,backend:'facet'};
+    const c={...base,experts:12,ranks,tokens:ranks*4,backend:'allgather'};
     for(const preset of ['hot','local','random']) {
       const routes=routesFor(c,preset), f=makeFlow(c,routes), edges=connections(f);
       assert.equal(f.splits.length,0);
       assert.equal(f.packets.length,ranks*c.tokens);
       assert.equal(edges.filter(e=>e.kind==='dispatch').length,ranks*c.tokens);
       assert.equal(edges.filter(e=>e.kind==='combine').length,ranks*c.tokens);
-      assert.equal(edges.filter(e=>e.kind==='expand').length,c.tokens*c.k);
-      assert.equal(edges.filter(e=>e.kind==='reduce').length,c.tokens*c.k);
+      const permutations=edges.filter(e=>e.kind==='permute');
+      assert.equal(permutations.length,c.tokens*c.k);
+      assert.equal(edges.filter(e=>e.kind==='expert-in' || e.kind==='expert-out').length,2*c.tokens*c.k);
+      for (const {from,to,branch,rows,x1,x2,y1,y2} of permutations) {
+        assert.equal(from,'fork-'+rows[0].key);
+        assert.equal(to,'bi-'+branch.e);
+        assert.equal(branch.t,rows[0].t);
+        assert.deepEqual([x1,y1],[forkX+rows[0].junction.half,rows[0].junction.y]);
+        assert.deepEqual([x2,y2],[gap(3).right,branch.batchY]);
+      }
+      const reductions=edges.filter(e=>e.kind==='reduce');
+      assert.equal(reductions.length,c.tokens*c.k);
+      for (const {from,to,branch,rows,x1,x2,y1,y2} of reductions) {
+        assert.equal(from,'bo-'+branch.e);
+        assert.equal(to,'merge-'+rows[0].key);
+        assert.deepEqual([x1,y1],[gap(5).left,branch.batchY]);
+        assert.deepEqual([x2,y2],[mergeX-rows[0].junction.half,rows[0].junction.y]);
+      }
       assert.equal(edges.filter(e=>e.remote).length,2*c.tokens*(ranks-1));
       assert.equal(new Set(edges.map(e=>e.id)).size,edges.length);
       for(const p of f.packets) {
@@ -445,7 +498,7 @@ test('all peer splits are contiguous and keep their shape during exchange',()=>{
   for (const preset of ['hot','random','local']) {
     const c={...base,ranks,tokens,experts,k};
     const routes=routesFor(c,preset);
-    const {splits,packets}=makeFlow(c,routes);
+    const {splits,returnSplits,packets}=makeFlow(c,routes);
     const matrix=peerRows(packets,ranks);
     const sent=Array(ranks).fill(0),received=Array(ranks).fill(0);
     assert.equal(splits.length,ranks*ranks);
@@ -469,6 +522,22 @@ test('all peer splits are contiguous and keep their shape during exchange',()=>{
     }
     assert.equal(sent.reduce((n,x)=>n+x,0),packets.length);
     assert.equal(received.reduce((n,x)=>n+x,0),packets.length);
+    sent.fill(0);
+    received.fill(0);
+    assert.equal(returnSplits.length,splits.length);
+    for (const {src,dst,rows,send,receive,height} of returnSplits) {
+      const forward=splits[dst*ranks+src].rows;
+      const tokens=[...new Set(forward.map(p=>p.t))].sort((a,b)=>a-b);
+      assert.deepEqual(rows.map(row=>row.t),tokens);
+      assert.equal(rows.reduce((n,row)=>n+row.branches.length,0),forward.length);
+      for (const row of rows) {
+        assert.equal(row.sendIndex,sent[src]++);
+        assert.equal(row.recvIndex,received[dst]++);
+        assert.ok(row.send>send && row.send<send+height);
+        assert.ok(row.receive>receive && row.receive<receive+height);
+        assert.ok(row.branches.every(a=>a.t===row.t && a.dst===src && a.src===dst));
+      }
+    }
   }
 });
 test('DeepEP teaching model sends each token only once per destination rank',()=>{
@@ -476,13 +545,21 @@ test('DeepEP teaching model sends each token only once per destination rank',()=
   assert.deepEqual(peerRows(packets,base.ranks),[[3,3],[4,3]]);
   assert.equal(remoteRows(packets),7);
 });
-test('Combine returns exactly the remote rows sent by Dispatch',()=>{
+test('Combine returns one remote row per token and expert rank with either backend',()=>{
   for(const [backend,send,back,count] of [['a2a','send-split','return-split',9],['deepep','dispatch','combine',7]]){
     const edges=connections(makeFlow({...base,backend},reference));
-    const keys=kind=>edges.filter(e=>e.remote && e.kind===kind).flatMap(e=>e.rows.map(p=>p.key)).sort();
-    assert.equal(keys(send).length,count);
-    assert.deepEqual(keys(back),keys(send));
+    const rows=kind=>edges.filter(e=>e.remote && e.kind===kind).flatMap(e=>e.rows);
+    const forward=rows(send), returned=rows(back);
+    assert.equal(forward.length,count);
+    assert.equal(returned.length,7);
+    const expected=[...new Set(forward.map(p=>`${p.t}@${p.dst}`))].sort();
+    const actual=returned.map(p=>`${p.t}@${backend==='a2a'?p.src:p.dst}`).sort();
+    assert.deepEqual(actual,expected);
   }
+  const {returnSplits}=makeFlow(base,reference);
+  const matrix=peerRows(returnSplits.flatMap(s=>s.rows),base.ranks);
+  assert.deepEqual(matrix,[[3,4],[3,3]]);
+  assert.deepEqual(exchange.splitsForRank(matrix,0),{send:[3,4],receive:[3,3]});
 });
 test('all-local routing has zero EP traffic and all-remote routing returns every token',()=>{
   assert.equal(remoteRows(makeFlow(base,routesFor(base,'local')).packets),0);
@@ -512,7 +589,6 @@ test('expert positions stay fixed, including idle experts, and every route reach
         const owner=Math.floor(packet.t/perRank);
         assert.equal(laneOf(packet.source),owner);
         if (flow.splits.length) assert.equal(laneOf(packet.send),owner);
-        if (flow.slots) for (const a of packet.branches) assert.equal(laneOf(a.slotY),owner);
         for(const a of packet.branches){
           // Per-rank deduplication can reorder interleaved Top-k choices.
           assert.equal(visited[packet.t][a.j],undefined);
@@ -544,7 +620,7 @@ test('router rejects duplicate experts / invalid weights and normalizes valid ro
 });
 
 test('one full-width shared expert runs on each original token without changing routed traffic',()=>{
-  for (const [type,backend] of [['standard','a2a'],['latent','deepep'],['facet','facet'],['multi-latent','hp']])
+  for (const [type,backend] of [['standard','a2a'],['latent','deepep'],['standard','allgather'],['multi-latent','hp']])
   for (const ranks of [1,2,4]) {
     const hp=backend==='hp', heads=hp?4:1;
     const c={...base,type,backend,ranks,heads,tokens:ranks*4,experts:4};

@@ -1,10 +1,11 @@
 (() => {
   'use strict';
-  const {defaultExperts, defaultCapacity, expertOptions, topKOptions, rankOptions, routesFor, editorRows, validateEditor,
-    headCount, headsPerRank, headRank} = MoeModel;
+  const {defaultExperts, defaultSlots, expertOptions, topKOptions, rankOptions, routerShape,
+    routesFor, editorRows, validateRoutes, headCount, headsPerRank, headRank} = MoeModel;
   const {drawDiagram, palette} = MoeDiagram;
 
   const $=id=>document.getElementById(id);
+  const tokenCount=$('tokens-per-rank'), routeEditor=$('route-editor');
   let c, routes, diagram, headRoutes;
   let head=0, previousBackend='a2a';
   let pinned=null, trace=null;
@@ -12,13 +13,12 @@
   $('moe-type').value=initial.type;
   $('heads').value=initial.heads;
   $('shared-experts').value=initial.shared;
-  $('tokens-per-rank').value=initial.tokensPerRank;
+  tokenCount.value=initial.tokensPerRank;
   $('backend').value=initial.backend;
   $('preset').value=initial.preset;
   $('edit-weights').checked=initial.weights;
   let seed=initial.seed;
-  const initialChoice=initial.type==='expert-choice';
-  let preferredK=initialChoice?2:initial.k, capacity=initialChoice?initial.k:defaultCapacity;
+  const preferredSlots={...defaultSlots,[routerShape(initial).parameter]:initial.k};
   let basePreset=initial.preset, draft=null;
   const selections={
     ep:{ranks:initial.ep,experts:defaultExperts('standard')},
@@ -39,40 +39,39 @@
     const ranks=options.includes(selected.ranks)?selected.ranks:hp && selected.ranks>heads?heads:2;
     setOptions('ranks',options,ranks);
   }
-  function updateSlots() {
-    const choice=$('moe-type').value==='expert-choice';
-    const limit=choice?+$('ranks').value*tokenCount.valueAsNumber:+$('experts').value;
-    setOptions('topk',topKOptions(limit),Math.min(choice?capacity:preferredK,limit));
+  function updateSlots({byExpert:choice,limit,parameter}) {
+    setOptions('topk',topKOptions(limit),Math.min(preferredSlots[parameter],limit));
     $('topk-label').textContent=choice?'Capacity':'Top-k';
     $('topk').title=choice?'Tokens selected per expert across all ranks':'Experts selected per token';
     $('hot-preset').textContent=choice?'Hot tokens':'Hot experts';
     $('seed').title=choice?'Replay token scores and picks':'Replay the weights and any random expert IDs';
   }
   function readConfig(){
-    const ranks=+$('ranks').value,tokensPerRank=+$('tokens-per-rank').value;
+    const ranks=+$('ranks').value,tokensPerRank=tokenCount.valueAsNumber;
     const type=$('moe-type').value;
     const backend=$('backend');
     const hp=type==='multi-latent';
-    const experts=+$('experts').value;
+    const experts=+$('experts').value, tokens=ranks*tokensPerRank;
+    const router=routerShape({type,experts,tokens});
+    updateSlots(router);
     selections[hp?'hp':'ep']={ranks,experts};
-    // Remember EP settings while the model fixes or hides its backend.
+    // Remember the selected EP backend when switching to a local or head-parallel view.
     if (!backend.disabled) previousBackend=backend.value;
-    backend.disabled=hp || ranks===1 || type==='facet';
-    backend.value=hp?'hp':ranks===1?'local':type==='facet'?'facet':previousBackend;
+    backend.disabled=hp || ranks===1;
+    backend.value=hp?'hp':ranks===1?'local':previousBackend;
     $('backend-field').hidden=hp;
     $('heads-field').hidden=!hp;
     $('rank-label').textContent=hp?'Head Parallel':'EP ranks';
     $('local-preset').textContent=hp?'By source rank':'Prefer local';
-    return {ranks,heads:+$('heads').value,tokensPerRank,tokens:ranks*tokensPerRank,experts,
+    return {ranks,heads:+$('heads').value,tokensPerRank,tokens,experts,router,
       k:+$('topk').value,backend:backend.value,type,shared:+$('shared-experts').value};
   }
   function configure(){
     if (!tokenCount.reportValidity()) return;
-    updateSlots();
     const next=readConfig();
     const first=!c;
-    const directionChanged=(c?.type==='expert-choice')!==(next.type==='expert-choice');
-    const structure=first || directionChanged || ['ranks','tokens','experts','k'].some(k=>next[k]!==c[k]);
+    const structure=first || c.router.byExpert!==next.router.byExpert ||
+      ['ranks','tokens','experts','k'].some(key=>next[key]!==c[key]);
     const viewChanged=c?.type!==next.type || c?.heads!==next.heads;
     c=next;
     if (structure || viewChanged) {
@@ -95,11 +94,11 @@
     rebuild(first);
   }
   function routeCell(slot,i,j) {
-    const choice=c.type==='expert-choice';
+    const {byExpert:choice,limit,id}=c.router;
     const owner=choice?`Expert ${i}`:`Token ${i}`;
-    const weight=draft?.[i][j].w ?? Number(slot.w.toFixed(6));
+    const weight=draft?slot.w:Number(slot.w.toFixed(6));
     return `<td>
-      <input type="number" min="0" max="${(choice?c.tokens:c.experts)-1}" step="1" value="${choice?slot.t:slot.e}"
+      <input type="number" min="0" max="${limit-1}" step="1" value="${slot[id]}"
           data-t="${i}" data-j="${j}" aria-label="${owner}, ${choice?'token':'expert'} ${j+1}">
       <label class="route-weight">${c.k<4?'w':''}<input type="number" min="0" ${choice?'max="1"':''} step="any"
           value="${weight}" data-weight="${i}-${j}" aria-label="${owner}, weight ${j+1}"></label>
@@ -107,9 +106,9 @@
   }
   function editor(inputs=null){
     draft=inputs;
-    const rows=editorRows(c,routes), n=rows.length/c.ranks;
-    const hp=c.type==='multi-latent', choice=c.type==='expert-choice';
-    const name=choice?'Expert':'Token', id=choice?'expert':'token';
+    const rows=draft??editorRows(c,routes), n=rows.length/c.ranks;
+    const hp=c.type==='multi-latent', choice=c.router.byExpert;
+    const name=choice?'Expert':'Token', id=name.toLowerCase();
     $('route-size').textContent=`${rows.length} × ${c.k}`;
     const headers=Array.from({length:c.k},(_,j)=>`<th scope="col">${choice?'Pick':'Top'} ${j+1}</th>`).join('');
     const label=choice?'Expert × selected token IDs':'Token × Top-k expert IDs';
@@ -128,21 +127,18 @@
       }
       html+='</tbody>';
     }
-    $('route-editor').innerHTML=html+'</table>';
-    $('route-editor').classList.toggle('show-weights',$('edit-weights').checked);
+    routeEditor.innerHTML=html+'</table>';
+    routeEditor.classList.toggle('show-weights',$('edit-weights').checked);
     syncEditorColors();
-    const range=choice?`Token IDs 0–${c.tokens-1}`:`Expert IDs 0–${c.experts-1}`;
+    const range=`${choice?'Token':'Expert'} IDs 0–${c.router.limit-1}`;
     $('route-status').textContent=range+' · Edits apply instantly';
     $('route-status').dataset.state='valid';
   }
 
   function tokenCoverage() {
     const panel=$('token-coverage');
-    panel.hidden=c.type!=='expert-choice';
-    if (panel.hidden) {
-      panel.replaceChildren();
-      return;
-    }
+    panel.hidden=!c.router.byExpert;
+    if (panel.hidden) return panel.replaceChildren();
     const picks=routes.map(({length:n},t)=>
       `<button data-token="${t}" data-count="${n}" aria-pressed="false"
         aria-label="Trace token ${t}, selected by ${n} expert${n===1?'':'s'}">
@@ -150,23 +146,21 @@
       </button>`);
     panel.innerHTML=`<p>Experts per token</p><div>${picks.join('')}</div>`;
   }
-  $('route-editor').addEventListener('input',applyRoutingEdit);
+  routeEditor.addEventListener('input',applyRoutingEdit);
   $('edit-weights').addEventListener('change',()=>{
-    $('route-editor').classList.toggle('show-weights',$('edit-weights').checked);
+    routeEditor.classList.toggle('show-weights',$('edit-weights').checked);
     syncUrl();
   });
   function applyRoutingEdit(){
     syncEditorColors();
     try{
-      const experts=$('route-editor').querySelectorAll('[data-t]');
-      const weights=$('route-editor').querySelectorAll('[data-weight]');
-      const choice=c.type==='expert-choice';
-      const count=choice?c.experts:c.tokens;
-      const proposed=Array.from({length:count},(_,row)=>Array.from({length:c.k},(_,j)=>{
-        const i=row*c.k+j;
-        return {[choice?'t':'e']:experts[i].valueAsNumber,w:weights[i].valueAsNumber};
-      }));
-      routes=validateEditor(proposed,c);
+      const {byExpert:choice,id}=c.router;
+      const proposed=Array.from(routeEditor.querySelectorAll('.route-row'),row=>
+        Array.from(row.querySelectorAll('td'),cell=>({
+          [id]:cell.querySelector('[data-t]').valueAsNumber,
+          w:cell.querySelector('[data-weight]').valueAsNumber
+        })));
+      routes=validateRoutes(proposed,c);
       draft=proposed;
       headRoutes[head]=routes;
       $('preset').value='custom';
@@ -181,7 +175,7 @@
     rebuild();
   }
   function updateHint(){
-    const choice=c.type==='expert-choice';
+    const choice=c.router.byExpert;
     const hints=choice?{
       random:'Each expert picks its highest-scoring tokens across all ranks.',
       balanced:'Cyclic token IDs · Seed controls weights.',
@@ -248,10 +242,7 @@
     routes=headRoutes[head];
     pinned=null;
     editor();
-    viewInfo();
-    showTrace(null);
-    MoeInspector.update({...c,head,seed},headRoutes,diagram,pinned);
-    syncUrl();
+    refresh();
   });
   function viewInfo() {
     $('line-legend').hidden=c.ranks===1;
@@ -260,18 +251,18 @@
     const perRank=multiLatent?headsPerRank(c):0;
     $('expert-label').textContent=multiLatent?'Experts / head':'Routed experts';
     const notes={
-      latent:c.ranks===1?'Down-project before reorder · Up-project after the sum':
+      latent:c.ranks===1?'Down-project before gathering · Up-project after scatter-add':
         'Down-project before dispatch · Up-project after combine',
-      'multi-latent':`${perRank} head${perRank===1?'':'s'} per rank`,
-      facet:c.ranks===1?'':'Logical collectives · All tokens reach every rank'
+      'multi-latent':`${perRank} head${perRank===1?'':'s'} per rank`
     };
-    if (c.type==='expert-choice') {
+    if (c.router.byExpert) {
       const hits=routes.filter(row=>row.length).length;
       notes[c.type]=`${c.k} token${c.k===1?'':'s'} per expert · ${hits}/${c.tokens} tokens selected`;
     }
     if (multiLatent && c.shared) notes[c.type]+=' · Optional shared branch at model width';
-    $('view-note').textContent=notes[c.type] || '';
-    $('view-note').hidden=!notes[c.type];
+    const note=c.backend==='allgather'?'All ranks receive the tokens · Expert batches are gathered locally':notes[c.type];
+    $('view-note').textContent=note || '';
+    $('view-note').hidden=!note;
   }
   function applyPreset(){
     loadPreset();
@@ -293,8 +284,8 @@
   });
   $('seed').addEventListener('blur',()=>{$('seed').value=seed;});
   function syncEditorColors() {
-    $('route-editor').querySelectorAll('[data-t]').forEach(el => {
-      const e=c.type==='expert-choice'?+el.dataset.t:el.valueAsNumber;
+    routeEditor.querySelectorAll('[data-t]').forEach(el => {
+      const e=c.router.byExpert?+el.dataset.t:el.valueAsNumber;
       el.style.setProperty('--expert', palette[e] || '#94a3b8');
     });
   }
@@ -339,7 +330,8 @@
     return 'Select an operation to see its lines and PyTorch code, a line to highlight both ends, or a token to trace its path.';
   }
 
-  function highlight() {
+  function showTrace(next) {
+    trace=next;
     diagram.highlight(trace,pinned);
     $('clear-trace').hidden=!pinned;
     const edge=diagram.edges.get(trace?.edge);
@@ -348,8 +340,8 @@
     const rows=active?(edge?.rows || diagram.details.get(trace?.block)?.rows || []):[];
     const branches=edge?.branch ? [edge.branch] : rows.flatMap(p=>p.branches);
     const matches=(t,e)=>branches.some(a=>(t==null || a.t===t) && a.e===e);
-    const choice=c.type==='expert-choice';
-    $('route-editor').querySelectorAll('.route-row').forEach((row,i)=>{
+    const choice=c.router.byExpert;
+    routeEditor.querySelectorAll('.route-row').forEach((row,i)=>{
       const focused=choice?trace?.e===i:focusedToken===i || rows.some(p=>p.t===i);
       row.classList.toggle('highlight',focused);
       row.querySelector('button').setAttribute('aria-pressed',active && (choice?pinned?.e:pinned?.t)===i);
@@ -365,10 +357,6 @@
     $('trace-info').textContent=traceText();
   }
 
-  function showTrace(next) {
-    trace = next;
-    highlight();
-  }
   function targetOf(event) {
     const item=event.target?.closest?.('[data-operation], [data-edge], [data-info], [data-expert], [data-token][role=button], button[data-token]');
     if (!item) return null;
@@ -422,29 +410,29 @@
   }
 
   function rebuild(first=false) {
-    viewInfo();
-    tokenCoverage();
     diagram=drawDiagram($('diagram'),$('diagram-heading'),c,c.type==='multi-latent'?headRoutes:routes);
     if ((pinned?.block && !diagram.details.has(pinned.block)) ||
         (pinned?.edge && !diagram.edges.has(pinned.edge)) ||
         (pinned?.operation && !diagram.operations.has(pinned.operation))) pinned=null;
+    tokenCoverage();
+    refresh(first);
+  }
+  function refresh(first=false) {
+    viewInfo();
     showTrace(pinned);
     MoeInspector.update({...c,head,seed},headRoutes,diagram,pinned);
     if (first && initial.code) MoeInspector.open(initial.code,initial.view);
     syncUrl();
   }
 
-  for(const id of ['moe-type','heads','experts']) $(id).addEventListener('change',updateOptions);
-  $('topk').addEventListener('change',()=>{
-    if (c.type==='expert-choice') capacity=+$('topk').value;
-    else preferredK=+$('topk').value;
+  document.querySelector('.configuration').addEventListener('change',({target})=>{
+    if (target===tokenCount && target.valueAsNumber===c.tokensPerRank) return;
+    if (['moe-type','heads','experts'].includes(target.id)) updateOptions();
+    if (target.id==='topk') preferredSlots[c.router.parameter]=+target.value;
+    configure();
   });
-  const tokenCount=$('tokens-per-rank');
   tokenCount.addEventListener('input',()=>{
     if (tokenCount.validity.valid && tokenCount.valueAsNumber!==c.tokensPerRank) configure();
-  });
-  tokenCount.addEventListener('change',()=>{
-    if (tokenCount.valueAsNumber!==c.tokensPerRank) configure();
   });
   // Two custom links may differ only in the fragment. Opening the second in
   // this tab then skips page initialization. replaceState never fires hashchange.
@@ -456,9 +444,6 @@
     rebuild();
   });
   $('code-panel').addEventListener('viewchange',syncUrl);
-  for(const id of ['moe-type','heads','ranks','experts','shared-experts','topk','backend']) {
-    $(id).addEventListener('change',configure);
-  }
   document.addEventListener('keydown',e=>{
     if(e.key==='Escape' && pinned) toggleTrace(null);
   });
