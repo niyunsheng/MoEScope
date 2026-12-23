@@ -4,6 +4,7 @@ const MoeInspector = (() => {
   const panel=$('code-panel');
   let example, diagram, config, tables, active, focus;
   let view='stage', dismissed=false;
+  const rankList=peers=>`[R${peers.join(', R')}]`;
 
   function show(open) {
     panel.hidden=!open;
@@ -47,12 +48,27 @@ const MoeInspector = (() => {
       return 'Each expert selects across all ranks. Fixed or edited picks replay directly. Selected scores keep their original scale.';
     }
     if (view==='router') return 'The full script uses these expert IDs and normalized weights from the last valid edit.';
-    const deep=config.backend==='deepep';
-    const note=deep?'PyTorch emulates the expanded layout on CPU. No DeepEP kernels run.':'';
-    if (view==='full') return note;
+    const deep=config.backend==='deepep', joint=MoeModel.jointDispatch(config);
+    const note=deep?'Gloo simulates Flex routing on CPU without DeepEP kernels.':'';
+    const expertRank=edge?.rank ?? edge?.src ?? packet?.dst;
+    const tpGroup=view==='stage' && expertRank!=null && config.tp>1?
+      rankList(MoeModel.tpPeers(config,Math.floor(expertRank/config.tp))):'';
+    const separate=config.tp>1?`TP AllGather collects inputs${tpGroup?' on '+tpGroup:''}. ReduceScatter sums partial outputs and restores the sequence shards.`:'';
+    const scope=`EP × TP group (${config.ranks*config.tp} ranks)`;
+    const tp=joint?(deep?
+      `${scope} · Flex dispatch targets all shards of each selected expert. Combine sums their weighted outputs at the token owner.`:
+      `${scope} · AllGather collects all tokens. ReduceScatter sums weighted outputs from every expert shard.`):separate;
+    if (view==='full') return [tp,joint && config.shared?'S0 uses separate TP collectives.':'',note].filter(Boolean).join(' ');
+    if (active==='tp-gather' || active==='tp-scatter') {
+      const group=tpGroup?`TP group ${tpGroup}`:`Each TP group (${config.tp} ranks)`;
+      const wire=edge?.branches?` · R${edge.src} → R${edge.dst} · ${edge.branches.length} rows`:'';
+      const help=active==='tp-gather'?'Gather variable-length expert batches in TP rank order. Padding is omitted from the diagram.':
+        'Sum matching partial outputs and restore local rows before applying routing weights.';
+      return `${group}${wire} · ${help}`;
+    }
     if (active==='shared') {
       const n=config.tokensPerRank;
-      return `S0 · ${n} full-width token${n===1?'':'s'} per rank · No Top-k weights or cross-rank transfers`;
+      return `S0 · ${n} full-width token${n===1?'':'s'} per rank · ${separate || 'No Top-k weights or cross-rank transfers'}`;
     }
     if (active==='add') {
       if (config.type==='multi-latent') return 'Add S0 once per original token after concatenating and projecting all heads.';
@@ -68,13 +84,19 @@ const MoeInspector = (() => {
       const target=packet?`Head ${packet.head} on R${packet.dst}`:'Head ranks';
       const direction=back?`${target} → ${source}`:`${source} → ${target}`;
       const size=localHeads===1?String(n):`${localHeads} heads × ${config.tokensPerRank} tokens = ${n}`;
-      return `${direction} · ${size} sub-token${n===1?'':'s'} per peer · Equal splits for every Top-k`;
+      const group=config.tp>1 && packet?` · HP group ${rankList(MoeModel.routePeers(config,packet.src%config.tp))}`:'';
+      return `${direction}${group} · ${size} sub-token${n===1?'':'s'} per peer · Equal splits for every Top-k`;
     }
     if (active==='send-split' || active==='return-split') {
       const back=active==='return-split';
+      if (!packet && config.tp>1) {
+        return `Each EP group exchanges rows across ${config.ranks} ranks at a fixed TP index. Select a transfer to inspect its split sizes.`;
+      }
       const rank=packet?.src ?? 0;
-      const {send,receive}=MoeExchange.splitsForRank(back?diagram.returnSplitSizes:diagram.splitSizes,rank);
-      return `${head}Rank ${rank} · send [${send.join(', ')}] → receive [${receive.join(', ')}] · rows per peer`;
+      const peers=MoeModel.routePeers(config,rank%config.tp);
+      const group=config.tp>1?` · EP group ${rankList(peers)}`:'';
+      const {send,receive}=MoeExchange.splitsForRank(back?diagram.returnSplitSizes:diagram.splitSizes,rank,peers);
+      return `${head}Rank ${rank}${group} · send [${send.join(', ')}] → receive [${receive.join(', ')}] · rows per peer`;
     }
     if (active==='experts') {
       const t=focus?.t ?? packet?.t ?? routes.findIndex(row=>row.some(a=>a.e===focus?.e));
@@ -87,13 +109,13 @@ const MoeInspector = (() => {
       const terms=routes[index].map(a=>`${Number(a.w.toPrecision(4))} × E${a.e}(${input})`).join(' + ');
       if (head) {
         const add=config.shared?' · Add S0 once after concat + projection.':'';
-        return `${head}y${index}${suffix} = ${terms}${add}`;
+        return `${head}y${index}${suffix} = ${terms}${add}${tp?' · '+tp:''}`;
       }
       const routed=latent?`Up(${terms})`:terms;
       const shared=config.shared?` + S0(t${index})`:'';
-      return `y${index} = ${routed}${shared}${deep?' · '+note:''}`;
+      return [`y${index} = ${routed}${shared}`,tp,note].filter(Boolean).join(' · ');
     }
-    return note;
+    return [joint?tp:'',note].filter(Boolean).join(' ');
   }
 
   function render(reset=true) {
@@ -109,7 +131,7 @@ const MoeInspector = (() => {
     const note=details();
     $('code-note').textContent=note;
     $('code-note').hidden=!note;
-    $('run-mode').textContent=config.ranks===1?'CPU · BF16':'CPU · Gloo · BF16';
+    $('run-mode').textContent=config.ranks*config.tp===1?'CPU · BF16':'CPU · Gloo · BF16';
     $('run-command').textContent=example.command;
     if ($('code-source').textContent!==step.source) highlight(step.source);
     if (reset) $('code-scroll').scrollTo(0,0);
@@ -128,7 +150,7 @@ const MoeInspector = (() => {
       return key.startsWith('c')?'return-split':'send-split';
     }
     const kind=diagram.edges.get(trace?.edge)?.kind;
-    if (kind==='shared-in' || kind==='shared-out') return 'shared';
+    if (kind?.startsWith('shared-')) return 'shared';
     if (kind==='expert-in' || kind==='expert-out') return 'experts';
     if (kind==='sum') return 'unpermute-sum';
     if (config.backend==='allgather') return ({dispatch:'gather',reduce:'unpermute-sum',combine:'scatter'})[kind] || kind;

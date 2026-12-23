@@ -1,6 +1,6 @@
 const MoeBuffers = (() => {
   'use strict';
-  const {columns,returnX} = MoeFlow;
+  const {columns,returnX,epX} = MoeFlow;
   const {headSuffix,summedToken}=MoeModel;
   const tokenLabel=(t,latent=false,head)=>`${latent?'z':'t'}${t}${head==null?'':headSuffix(head)}`;
   function tokenCell(label,height=18,half=20,compact=false) {
@@ -86,7 +86,7 @@ const MoeBuffers = (() => {
       });
       const sendX=reverse?returnX.send:columns[1], receiveX=reverse?returnX.receive:columns[2];
       for(const [x,y,side] of [[sendX,split.send,'before'],[receiveX,split.receive,'after']]) {
-        racks.push(rack({key,side,x,y,half:rackHalf,height,radius:5,
+        racks.push(rack({key,side,x:epX(flow,x),y,half:rackHalf,height,radius:5,
           classes:`${leg} ${side} ${local?'local':'remote'}${rows.length?'':' vacant'}`,
           title,content:body.map(block=>block(side)).join('')}));
       }
@@ -124,7 +124,7 @@ const MoeBuffers = (() => {
             </g>`;
           }).join('');
           const control=flow.localOnly?'':`data-info="${key}" role="button" tabindex="0" aria-pressed="false" aria-label="${title}"`;
-          frames.push(rack({key,side,x:cx,y,half:x.half,height,radius:6,
+          frames.push(rack({key,side,x:epX(flow,cx),y,half:x.half,height,radius:6,
             classes:`head-frame h${head} ${local?'local':'remote'}`,
             title:rackTitle(x.half,18,5,12.5,label,control),content:cells}));
         }

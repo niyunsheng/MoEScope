@@ -4,7 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="Trace tokens through routing, dispatch, expert computation and combine in a forward MoE pass.">
   <title>MoE Scope · Forward explorer</title>
-  <link rel="stylesheet" href="./style.css?v=8">
+  <link rel="stylesheet" href="./style.css?v=14">
 </head>
 <body>
   <header class="topbar">
@@ -17,17 +17,18 @@
         <option value="expert-choice">Expert Choice MoE</option>
       </select></label>
       <label id="experts-field"><span id="expert-label">Routed experts</span><select id="experts"></select></label>
-      <label id="shared-field" title="Each shared expert processes every full-width token once on its original rank, outside Top-k routing.">Shared experts<select id="shared-experts"><option selected>0</option><option>1</option></select></label>
+      <label id="shared-field" title="The shared expert processes each token once, outside Top-k routing.">Shared experts<select id="shared-experts"><option selected>0</option><option>1</option></select></label>
       <label id="heads-field" hidden>Heads<select id="heads"><option selected>2</option><option>4</option><option>8</option></select></label>
       <label><span id="rank-label">EP ranks</span><select id="ranks"></select></label>
-      <label>Tokens / rank<input id="tokens-per-rank" type="number" required min="1" max="16" step="1" value="4"></label>
+      <label id="tp-field" hidden title="Tensor and sequence parallelism. Set to 1 to return to the standard view.">TP/SP<select id="tp"></select></label>
+      <label title="Number of tokens on each rank before dispatch.">Tokens / rank<input id="tokens-per-rank" type="number" required min="1" max="16" step="1" value="4"></label>
       <label><span id="topk-label">Top-k</span><select id="topk"></select></label>
-      <label class="wide" id="backend-field">Backend<select id="backend">
-        <option value="allgather">AllGather</option>
+      <label class="wide" id="backend-field" title="How tokens travel to their experts and back.">Dispatcher<select id="backend">
         <option value="a2a" selected>All-to-All</option>
-        <option value="deepep">DeepEP v2 (expanded)</option>
+        <option value="allgather">AllGather</option>
+        <option value="deepep">Flex / DeepEP</option>
         <option value="hp" hidden>Head Parallel</option>
-        <option value="local" hidden>Local only</option>
+        <option value="local" hidden>No EP exchange</option>
       </select></label>
     </div>
     <nav aria-label="Project links">
@@ -128,14 +129,14 @@
     <footer id="references"><span>MoE Scope · Interactive teaching model</span><nav><a href="https://arxiv.org/abs/2401.06066">DeepSeekMoE ↗</a><a href="https://arxiv.org/abs/2202.09368">Expert Choice ↗</a><a href="https://github.com/deepseek-ai/DeepEP">DeepEP ↗</a><a href="https://arxiv.org/abs/2601.18089">LatentMoE ↗</a><a href="https://arxiv.org/abs/2602.04870">MH LatentMoE ↗</a></nav></footer>
   </main>
   <!-- Classic scripts also run when the page is opened directly from disk. -->
-  <script src="./model.js?v=13"></script>
-  <script src="./share.js?v=4"></script>
-  <script src="./flow.js?v=15"></script>
-  <script src="./buffers.js?v=16"></script>
-  <script src="./diagram.js?v=28"></script>
-  <script src="./exchange.js?v=23"></script>
-  <script src="./inspector.js?v=18"></script>
-  <script src="./app.js?v=6"></script>
+  <script src="./model.js?v=16"></script>
+  <script src="./share.js?v=7"></script>
+  <script src="./flow.js?v=19"></script>
+  <script src="./buffers.js?v=18"></script>
+  <script src="./diagram.js?v=33"></script>
+  <script src="./exchange.js?v=27"></script>
+  <script src="./inspector.js?v=23"></script>
+  <script src="./app.js?v=12"></script>
   <script>
     if (!document.querySelector('#diagram .expert')) {
       document.getElementById('diagram-error').hidden = false;

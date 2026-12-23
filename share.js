@@ -1,11 +1,27 @@
 const MoeShare = (() => {
   'use strict';
-  const {defaultSeed, defaultExperts, defaultSlots, expertOptions, headCount, rankOptions,
+  const {defaultSeed, defaultExperts, defaultSlots, expertOptions, headCount, rankOptions, tpOptions,
     routerShape, routesFor, editorRows, validateRoutes, sameRow} =
     typeof module !== 'undefined' && module.exports ? require('./model.js') : MoeModel;
   const presets=['random','balanced','local','hot'];
-  const defaults={type:'standard',shared:0,heads:2,ep:2,hp:2,head:0,backend:'a2a',
+  const defaults={type:'standard',shared:0,heads:2,ep:2,hp:2,tp:1,head:0,backend:'a2a',
     tokens:4,...defaultSlots,preset:'random',seed:defaultSeed};
+
+  // Keep only edited rows. When resizing the sequence, drop rows that no
+  // longer fit and let the new preset supply those rows and any new tokens.
+  function routeEdits({c,seed,basePreset,head,tables,draft},target=c) {
+    const {id,rows:count,limit}=routerShape(target);
+    const edits=[];
+    for (let h=0;h<headCount(c);h++) {
+      const base=editorRows(c,routesFor(c,basePreset,seed,h));
+      const rows=h===head && draft ? draft : editorRows(c,tables[h]);
+      rows.forEach((row,i)=>{
+        if (i>=count || row.length!==target.k || row.some(a=>a[id]>=limit)) return;
+        if (!sameRow(row,base[i])) edits.push([h,i,...row.flatMap(a=>[a[id],a.w])].join(','));
+      });
+    }
+    return edits.length?'#routes='+edits.join('~'):null;
+  }
 
   // Keep the current host and deployment path, rebuilding only shareable state.
   function link({c,seed,preset,basePreset,head,tables,draft,weights,pinned,panel},href=location.href) {
@@ -27,25 +43,16 @@ const MoeShare = (() => {
       set('head',head);
     } else {
       set('ep',c.ranks);
-      if (c.ranks>1) set('backend',c.backend);
+      if ((c.ranks>1 || c.tp>1) && c.backend!=='local') set('backend',c.backend);
     }
+    set('tp',c.tp);
     set('tokens',c.tokensPerRank);
-    const {parameter,id}=routerShape(c);
+    const {parameter}=routerShape(c);
     set(parameter,c.k);
     if (preset==='custom') {
-      // One numeric record per changed row. Fragments stay out of HTTP
-      // requests, even when many rows across different heads were edited.
-      const edits=[];
-      for (let h=0;h<headCount(c);h++) {
-        const base=editorRows(c,routesFor(c,basePreset,seed,h));
-        const rows=h===head && draft ? draft : editorRows(c,tables[h]);
-        rows.forEach((row,i)=>{
-          if (!sameRow(row,base[i])) {
-            edits.push([h,i,...row.flatMap(a=>[a[id],a.w])].join(','));
-          }
-        });
-      }
-      if (edits.length) url.hash='routes='+edits.join('~');
+      // Fragments stay out of HTTP requests.
+      const edits=routeEdits({c,seed,basePreset,head,tables,draft});
+      if (edits) url.hash=edits;
       else preset=basePreset;
     }
     set('preset',preset);
@@ -85,8 +92,10 @@ const MoeShare = (() => {
     const requested=number(parallel,1,multi?8:16,defaults[parallel]);
     const ranks=rankOptions(experts,type,heads).includes(requested)?requested:defaults[parallel];
     const hp=multi?ranks:defaults.hp, ep=multi?defaults.ep:ranks;
+    const tp=Number(choice('tp',tpOptions.map(String),defaults.tp));
     const tokensPerRank=number('tokens',1,16,defaults.tokens);
-    const {parameter,limit}=routerShape({type,experts,tokens:tokensPerRank*ranks});
+    const tokens=tokensPerRank*ranks*tp;
+    const {parameter,limit}=routerShape({type,experts,tokens});
     const k=Math.min(limit,number(parameter,1,4,defaults[parameter]));
     const custom=q.get('preset')==='custom';
     const preset=choice(custom?'base':'preset',presets,defaults.preset);
@@ -95,7 +104,7 @@ const MoeShare = (() => {
     // A bare code link opens and pins a stage.
     const operation=q.get('op') || (!q.has('view') && code);
     const h=multi?number('traceHead',0,heads-1,undefined):undefined;
-    const t=number('token',0,tokensPerRank*ranks-1,undefined);
+    const t=number('token',0,tokens-1,undefined);
     const e=number('expert',0,experts-1,undefined);
     let trace=null;
     if (operation) trace={operation};
@@ -104,7 +113,7 @@ const MoeShare = (() => {
     else if (t!=null) trace={t,h};
     else if (e!=null && (!multi || h!=null)) trace={e,h};
     const shared=number('shared',0,1,defaults.shared);
-    return {type,experts,shared,heads,ep,hp,head:multi?number('head',0,heads-1,defaults.head):defaults.head,
+    return {type,experts,shared,heads,ep,hp,tp,head:multi?number('head',0,heads-1,defaults.head):defaults.head,
       tokensPerRank,k,backend:choice('backend',['a2a','deepep','allgather'],defaults.backend),
       seed:number('seed',0,0xffffffff,defaults.seed),preset,weights:q.get('weights')==='1',
       edits:custom?url.hash:null,trace,code,view};
@@ -131,7 +140,7 @@ const MoeShare = (() => {
     return {tables:raw.map(table=>validateRoutes(table,c)),draft:raw[head]};
   }
 
-  return {link,read,applyEdits};
+  return {link,read,routeEdits,applyEdits};
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports=MoeShare;

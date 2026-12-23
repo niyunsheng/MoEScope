@@ -25,6 +25,154 @@ test('EP options include every positive divisor of the selected expert count',()
   assert.deepEqual(rankOptions(12),[1,2,3,4,6,12]);
   assert.deepEqual(rankOptions(16),[1,2,4,8,16]);
 });
+test('TP peers share an expert rank and routing peers share a shard index',()=>{
+  assert.deepEqual(model.tpOptions,[1,2,4]);
+  assert.throws(()=>model.tensorParallelSize({tp:3}),RangeError);
+  const c={...base,tp:2};
+  assert.deepEqual([0,1].map(r=>model.tpPeers(c,r)),[[0,1],[2,3]]);
+  assert.deepEqual([0,1].map(i=>model.routePeers(c,i)),[[0,2],[1,3]]);
+  assert.deepEqual(makeFlow({...base,tp:1},routesFor(base)),makeFlow(base,routesFor(base)));
+});
+
+test('All-to-All and Head Parallel route SP tokens at a fixed TP index before TP AllGather',()=>{
+  for (const [type,ranks,tp,shared,preset='random'] of [
+    ['standard',1,4,1], ['standard',2,2,0], ['latent',2,2,1],
+    ['expert-choice',2,4,1,'hot'], // All selected rows come from one SP shard.
+    ['expert-choice',2,2,0], ['multi-latent',2,2,1]
+  ]) {
+    const hp=type==='multi-latent', backend=hp?'hp':'a2a', heads=hp?4:1, n=3;
+    const c={...base,type,backend,tp,heads,ranks,shared,experts:hp?4:8,tokens:ranks*tp*n};
+    const tables=Array.from({length:heads},(_,h)=>routesFor(c,preset,42,h));
+    const f=makeFlow(c,hp?tables:tables[0]), edges=connections(f);
+    assert.equal(model.jointDispatch(c),false);
+    const lane=y=>Math.floor((y-top)/f.rankHeight);
+    const owner=t=>Math.floor(t/n);
+    assert.equal(f.ranks.length,ranks*tp);
+    assert.equal(f.tokens.length,c.tokens);
+    f.ranks.forEach(({rank,mid},i)=>assert.deepEqual([rank,lane(mid)],[i,i]));
+    f.tokens.forEach(({t,src,y},i)=>assert.deepEqual([t,src,lane(y)],[i,owner(i),owner(i)]));
+    assert.equal(f.routeGroups.length,tp);
+    for (const [shard,group] of f.routeGroups.entries()) {
+      const peers=model.routePeers(c,shard);
+      assert.deepEqual(group.ranks.map(r=>r.rank),peers);
+      assert.deepEqual(group.tokens.map(t=>t.t),peers.flatMap(r=>Array.from({length:n},(_,i)=>r*n+i)));
+      for (const {t,src,dst,source,partial,branches} of group.packets) {
+        assert.deepEqual([src,lane(source),src%tp,dst%tp],[owner(t),owner(t),shard,shard]);
+        assert.ok(branches.every(a=>a.t===t && a.src===src && a.dst===dst));
+        if (partial) assert.deepEqual([partial.src,partial.dst,partial.t],[dst,src,t]);
+      }
+      for (const block of [...group.splits,...(group.returnSplits||[]),...(group.blocks||[])]) {
+        assert.deepEqual([lane(block.send),lane(block.receive)],[block.src,block.dst]);
+      }
+    }
+
+    // Each expert gathers its local batches in TP order, even with empty peers.
+    const routed=[], sharedRows=[];
+    const row=({head,e,t})=>[head,e,t];
+    assert.equal(f.experts.length,heads*c.experts*tp);
+    for (const {rank,e,head,members,gathered} of f.experts) {
+      const parallel=hp?Math.floor(head*ranks/heads):Math.floor(e*ranks/c.experts);
+      assert.equal(Math.floor(rank/tp),parallel);
+      const selected=tables[head??0].flatMap((picks,t)=>picks.some(a=>a.e===e)?[[head,e,t]]:[]);
+      const batches=Array.from({length:tp},(_,s)=>selected.filter(([,,t])=>owner(t)%tp===s));
+      const local=batches[rank%tp];
+      assert.deepEqual(members.map(row),local);
+      assert.deepEqual(gathered.members.map(row),batches.flat());
+      if (local.length) for (const peer of model.tpPeers(c,parallel)) routed.push([rank,peer,local]);
+    }
+    if (shared) for (const {rank} of f.ranks) for (const peer of model.tpPeers(c,Math.floor(rank/tp))) {
+      sharedRows.push([rank,peer,Array.from({length:n},(_,i)=>rank*n+i)]);
+    }
+
+    // ReduceScatter must return exactly the rows that each AllGather sent.
+    assert.equal(new Set(edges.map(edge=>edge.id)).size,edges.length);
+    for (const [prefix,expected] of [['tp',routed],['shared',sharedRows]]) {
+      for (const phase of ['gather','scatter']) {
+        const kind=prefix+'-'+phase;
+        const actual=edges.filter(edge=>edge.kind===kind).map(({src,dst,remote,y1,y2,branches,tokens})=>{
+          assert.deepEqual([lane(y1),lane(y2),remote],[src,dst,src!==dst]);
+          const rows=prefix==='tp'?branches.map(row):tokens.map(token=>token.t);
+          return phase==='gather'?[src,dst,rows]:[dst,src,rows];
+        });
+        assert.deepEqual(actual.sort(),expected.sort(),kind);
+      }
+    }
+  }
+});
+
+test('AllGather reaches every global rank while Flex sends one payload per selected shard',()=>{
+  const c={...base,tp:2,tokens:16};
+  const routes=routesFor(c,'random',42);
+  // R0 owns t1. Both selections (E6 and E5) have their two shards on R2 and R3.
+  const traffic=backend=>makeFlow({...c,backend},routes).packets.filter(p=>p.t===1)
+    .map(p=>[p.src,p.dst,p.branches.map(a=>a.e)]);
+  assert.deepEqual(traffic('a2a'),[[0,2,[6]],[0,2,[5]]]);
+  assert.deepEqual(traffic('deepep'),[[0,2,[6,5]],[0,3,[6,5]]]);
+  assert.deepEqual(traffic('allgather'),[[0,0,[]],[0,1,[]],[0,2,[6,5]],[0,3,[6,5]]]);
+});
+
+test('joint dispatchers deliver weighted routes to all expert shards and combine back to the SP owner',()=>{
+  for (const backend of ['deepep','allgather'])
+  for (const [type,ranks,tp,preset,seed,shared] of [
+    ['standard',1,4,'random',0,1], ['standard',2,2,'local',42,0],
+    ['standard',4,2,'hot',42,0], ['latent',2,4,'random',123,1],
+    ['expert-choice',2,2,'random',17,0], ['expert-choice',3,4,'hot',42,1]
+  ]) {
+    const world=ranks*tp, n=3;
+    const c={...base,type,ranks,tp,backend,shared,tokens:world*n,experts:12};
+    const routes=routesFor(c,preset,seed);
+    const f=makeFlow(c,routes), edges=connections(f);
+    const lane=y=>Math.floor((y-top)/f.rankHeight);
+    assert.equal(model.jointDispatch(c),true);
+    assert.ok(f.joint && !f.routeGroups && !f.localOnly);
+    assert.equal(f.ranks.length,world);
+    assert.equal(f.experts.length,c.experts*tp);
+    assert.equal(new Set(edges.map(edge=>edge.id)).size,edges.length);
+    assert.ok(!edges.some(e=>e.kind==='tp-gather' || e.kind==='tp-scatter'));
+    for (const kind of ['shared-gather','shared-scatter']) {
+      const links=edges.filter(e=>e.kind===kind);
+      assert.equal(links.length,shared*world*tp);
+      for (const {src,dst} of links) assert.equal(Math.floor(src/tp),Math.floor(dst/tp));
+    }
+
+    // AllGather also carries unselected tokens, whose return contributions are zero.
+    const expected=[];
+    for (const [t,row] of routes.entries()) for (let dst=0;dst<world;dst++) {
+      const picks=row.filter(a=>Math.floor(a.e*ranks/c.experts)===Math.floor(dst/tp));
+      if (picks.length || backend==='allgather') expected.push([t,Math.floor(t/n),dst,picks.map(a=>[a.e,a.w])]);
+    }
+    const actual=f.packets.map(({t,src,dst,branches})=>[t,src,dst,branches.map(a=>[a.e,a.w])]);
+    assert.deepEqual(actual.sort(),expected.sort());
+    for (const kind of ['dispatch','combine']) {
+      const links=edges.filter(e=>e.kind===kind);
+      assert.deepEqual(links.map(e=>e.rows[0].key).sort(),f.packets.map(p=>p.key).sort());
+      for (const {rows:[p],y1,y2,remote} of links) {
+        const lanes=kind==='dispatch'?[lane(y1),lane(y2)]:[lane(y2),lane(y1)];
+        assert.deepEqual(lanes,[p.src,p.dst]);
+        assert.equal(remote,p.src!==p.dst);
+      }
+    }
+    // Repeated expert IDs across TP shards still need distinct compute nodes.
+    const shardKeys=new Map(f.experts.map(x=>[x.e+'@'+x.rank,x.key]));
+    assert.equal(new Set(shardKeys.values()).size,c.experts*tp);
+    for (const kind of ['expert-in','expert-out']) {
+      const links=edges.filter(e=>e.kind===kind);
+      assert.equal(links.length,routes.flat().length*tp);
+      for (const {branch:a,from,to} of links) {
+        assert.equal(kind==='expert-in'?to:from,'expert-'+shardKeys.get(a.e+'@'+a.dst));
+      }
+    }
+    for (const {e,rank,y,members,gathered} of f.experts) {
+      assert.equal(gathered,undefined);
+      assert.equal(lane(y),rank);
+      assert.equal(Math.floor(rank/tp),Math.floor(e*ranks/c.experts));
+      const tokens=routes.flatMap((row,t)=>row.some(a=>a.e===e)?[t]:[]);
+      assert.deepEqual(members.map(a=>a.t),tokens);
+      for (const a of members) assert.deepEqual([a.e,a.src,a.dst,lane(a.batchY)],[e,Math.floor(a.t/n),rank,rank]);
+    }
+  }
+});
+
 test('Multi-head LatentMoE offers two or four experts per head and limits Top-k to the available experts',()=>{
   assert.deepEqual(model.expertOptions('multi-latent'),[2,4]);
   assert.deepEqual(model.topKOptions(2),[1,2]);

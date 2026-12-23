@@ -16,6 +16,107 @@ test('the runnable example is the script exported for seed 42',()=>{
   assert.match(stages.get('return-split').source,/output_split_sizes=return_recv,\s+input_split_sizes=return_send/);
 });
 
+test('split counts follow EP group order and retain zero-length peers',()=>{
+  const matrix=[[2,0,3,0],[0,2,0,3],[0,0,4,0],[0,0,0,4]];
+  const c={...base,tp:2};
+  assert.deepEqual(exchange.splitsForRank(matrix,1,model.routePeers(c,1)),{send:[2,3],receive:[2,0]});
+  assert.deepEqual(exchange.splitsForRank(matrix,2,model.routePeers(c,0)),{send:[0,4],receive:[3,4]});
+});
+
+test('All-to-All, local and head parallel gather batches and reduce-scatter them before weighting',()=>{
+  assert.equal(build({...base,tp:1}).source,build(base).source);
+  for (const stage of ['tp-gather','tp-scatter']) assert.equal(build(base).stages.has(stage),false);
+  for (const tp of [2,4]) for (const backend of ['local','a2a','hp']) {
+    const ranks=backend==='local'?1:2;
+    const type=backend==='hp'?'multi-latent':'standard';
+    const {source,command,stages}=build({...base,type,backend,ranks,tp,shared:1,tokens:4*ranks*tp});
+    assert.ok(command.includes(`--nproc-per-node=${ranks*tp} `));
+    assert.ok(source.includes(`= ${ranks}, 8, 4, 2  # N tokens per rank`));
+    assert.match(source,/global_rank = dist\.get_rank\(\)/);
+    assert.match(source,/rank, tp_rank = divmod\(global_rank, TP\)/);
+    assert.ok(source.includes(`R{global_rank} · ${backend==='hp'?'HP':'EP'} {rank} · TP {tp_rank}`));
+    assert.match(source,/inputs = torch\.randn\(WORLD, N, WIDTH\)\.to\(DTYPE\)\[global_rank\]/);
+    assert.doesNotMatch(source,/all_reduce|AllReduce/);
+    const gather=stages.get('tp-gather').source;
+    assert.match(gather,/tp_counts = tp_gather\(counts\)/);
+    assert.match(gather,/stride = max\(1, int\(sizes\.max\(\)\)\)/);
+    assert.match(gather,/tp_gather\(padded\)[\s\S]+batch = gathered\[positions\]/);
+    assert.match(gather,/dist\.all_gather\(pieces, rows, group=tp_group\)/);
+    const experts=stages.get('experts').source;
+    assert.match(experts,/w_gate\.chunk\(TP, dim=1\)\[shard\]/);
+    assert.match(experts,/w_up\.chunk\(TP, dim=1\)\[shard\]/);
+    assert.match(experts,/w2\.chunk\(TP, dim=0\)\[shard\]/);
+    assert.doesNotMatch(experts,/row_weights/);
+    const reduce=stages.get('tp-scatter').source;
+    assert.match(reduce,/partials\[positions\] = expert_y[\s\S]+tp_scatter\(partials\)\[:row_weights\.numel\(\)\][\s\S]+weighted = /);
+    assert.match(reduce,/dist\.reduce_scatter_tensor\(local, partials, group=tp_group\)/);
+    assert.match(stages.get('shared').source,/tp_gather\(inputs\)[\s\S]+expert\(shared_x, shared_id, shard=tp_rank\)[\s\S]+tp_scatter\(shared_partial\)/);
+    assert.match(source,/batch = [^\n]+\n[\s\S]+# TP AllGather[\s\S]+# Expert shards[\s\S]+# TP ReduceScatter[\s\S]+weighted = [\s\S]+return /);
+    if (backend==='a2a') {
+      assert.match(source,/all_to_all_single\(recv_x[\s\S]+# TP AllGather[\s\S]+# TP ReduceScatter[\s\S]+all_to_all_single\(returned/);
+    }
+    if (ranks===1) {
+      assert.match(source,/tp_group = dist\.group\.WORLD/);
+      assert.doesNotMatch(source,/route_group/);
+    } else {
+      assert.match(source,/peers = \[r \* TP \+ shard for shard in range\(TP\)\]/);
+      assert.match(source,/group=route_group/);
+      assert.match(source,/group=tp_group/);
+    }
+  }
+});
+
+test('joint dispatchers send to all expert shards and combine within EP × TP',()=>{
+  for (const backend of ['allgather','deepep']) for (const ranks of [1,2]) for (const tp of [2,4])
+  for (const type of ['standard','latent','expert-choice']) {
+    const c={...base,backend,ranks,tp,type,tokens:4*ranks*tp};
+    const {source,stages}=build(c);
+    assert.doesNotMatch(source,/route_group|tp_group|dist\.new_group|tp_gather|tp_scatter/);
+    assert.equal(stages.has('tp-gather'),false);
+    assert.equal(stages.has('tp-scatter'),false);
+    const dispatch=stages.get('dispatch').source;
+    const combine=stages.get('combine').source;
+    assert.match(dispatch,/all_ids \/\/ LOCAL == rank/);
+    assert.match(stages.get('experts').source,/shard=tp_rank[\s\S]+weighted = \(expert_y\.float\(\) \* row_weights/);
+    if (backend==='allgather') {
+      assert.match(dispatch,/range\(WORLD\)[\s\S]+all_gather\(parts, t, group=dist\.group\.WORLD\)/);
+      assert.match(combine,/torch\.zeros\(WORLD \* N, D\)[\s\S]+reduce_scatter_tensor\(out, partial, group=dist\.group\.WORLD\)/);
+      assert.doesNotMatch(source,/all_to_all/);
+    } else {
+      assert.match(dispatch,/ep_dest\[:, None\] \* TP \+ torch\.arange\(TP\)/);
+      assert.match(dispatch,/destinations \* N \+ selected\[:, None\]\)\.unique\(sorted=True\)/);
+      assert.match(dispatch,/minlength=WORLD[\s\S]+input_split_sizes=src_sizes, group=dist\.group\.WORLD/);
+      assert.match(combine,/exchange\(partial, recv, send\)[\s\S]+index_add_\(0, tokens, returned/);
+      assert.doesNotMatch(dispatch+combine,/all_gather|reduce_scatter/);
+    }
+    const shared=build({...c,shared:1});
+    assert.match(shared.stages.get('shared').source,/tp_gather\(inputs\)[\s\S]+tp_scatter\(shared_partial\)/);
+    for (const id of ['dispatch','experts','combine']) assert.deepEqual(shared.stages.get(id),stages.get(id));
+  }
+});
+
+test('TP/SP uses distinct token owners and gathers Expert Choice scores globally',()=>{
+  const c={...base,tp:2,tokens:16};
+  const {source,stages}=build(c);
+  const router=stages.get('router').source;
+  const routes=model.routesFor(c,'random',42);
+  for (let rank=0;rank<4;rank++) {
+    const ids=routes.slice(rank*4,rank*4+4).map(row=>row.map(slot=>slot.e));
+    assert.ok(router.includes(`${JSON.stringify(ids)},  # R${rank}\n`));
+  }
+  assert.match(source,/ids = EXPERT_IDS\[0, global_rank\]/);
+  assert.match(source,/weights = WEIGHTS\[0, global_rank\]/);
+  const choice=build({...c,type:'expert-choice'}).stages.get('router').source;
+  assert.match(choice,/logits\.view\(WORLD, N, EXPERTS\)\[global_rank\]/);
+  assert.match(choice,/dist\.all_gather\(parts, local_scores, group=dist\.group\.WORLD\)/);
+  assert.match(choice,/EXPERT_IDS = ids\.view\(1, WORLD, N, EXPERTS\)/);
+  const hp=build({...c,type:'multi-latent',backend:'hp',heads:4});
+  assert.match(hp.source,/EXPERT_IDS\[h, global_rank, t\]/);
+  for (const key of ['EXPERT_IDS','WEIGHTS']) {
+    assert.ok(hp.stages.get('permute').source.includes(`${key}[head, tp_rank::TP].reshape(HEAD_PARALLEL * N, K)`));
+  }
+});
+
 test('All-to-All keeps routing weights aligned and uses the same expert code as DeepEP',()=>{
   const {stages}=build(base);
   const deep=build({...base,backend:'deepep'});

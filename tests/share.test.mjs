@@ -49,6 +49,71 @@ test('Only changed values appear in the URL, including model-specific defaults',
   assert.equal(link({...home,tokensPerRank:3,k:1},{seed:0}),local+'?tokens=3&topk=1&seed=0');
 });
 
+test('TP defaults to one and round-trips independently of EP or Head Parallel',()=>{
+  assert.equal(share.read(local).tp,1);
+  for (const value of ['0','3','8','2.5','-1','abc']) assert.equal(share.read(local+'?tp='+value).tp,1);
+  for (const config of [home,{...home,ranks:1,backend:'local'},multi]) {
+    const original=share.link({c:config},local);
+    assert.equal(share.link({c:{...config,tp:1}},local),original);
+    for (const tp of [2,4]) {
+      const link=share.link({c:{...config,tp}},local);
+      assert.deepEqual(share.read(link),{...share.read(original),tp});
+    }
+  }
+});
+
+test('joint dispatchers round-trip even when the only parallel dimension is TP',()=>{
+  for (const ranks of [1,2]) for (const tp of [2,4]) for (const backend of ['allgather','deepep']) {
+    const c={...home,ranks,tp,backend,tokens:ranks*tp*home.tokensPerRank};
+    const pinned={t:c.tokens-1};
+    const saved=share.read(share.link({c,pinned},local));
+    assert.deepEqual([saved.ep,saved.tp,saved.backend,saved.trace.t],[ranks,tp,backend,pinned.t]);
+  }
+});
+
+test('TPSP links accept tokens on the last sequence shard and size Expert Choice globally',()=>{
+  for (const c of [home,multi]) for (const tp of [2,4]) {
+    const tokens=c.ranks*tp*c.tokensPerRank;
+    const state={c:{...c,tp,tokens}};
+    const trace=t=>share.read(share.link({...state,pinned:{t}},local)).trace;
+    assert.equal(trace(tokens-1).t,tokens-1);
+    assert.equal(trace(tokens),null);
+  }
+  const choice=local+'?type=expert-choice&ep=1&tokens=1&capacity=4';
+  for (const tp of [1,2,4]) assert.equal(share.read(choice+'&tp='+tp).k,tp);
+  for (const stage of ['tp-gather','tp-scatter']) {
+    const c={...home,tp:2,tokens:16}, panel={stage,view:'stage'};
+    const saved=share.read(share.link({c,panel,pinned:{operation:stage}},local));
+    assert.equal(saved.code,stage);
+    assert.deepEqual(saved.trace,{operation:stage});
+  }
+});
+
+test('resizing TPSP keeps edited rows in range and seeds the other rows',()=>{
+  const c={...home,tp:2,tokens:16}, seed=42, basePreset='balanced';
+  const tables=tablesFor(c,basePreset,seed);
+  const draft=tables[0].slice();
+  draft[0]=draft[15]=[{e:6,w:3},{e:7,w:1}];
+  const state={c,tables,draft,head:0,seed,basePreset,preset:'custom'};
+  const saved=share.read(share.link(state,local));
+  assert.equal(saved.edits,share.routeEdits(state));
+  for (const tp of [1,4]) {
+    const target={...home,tp,tokens:home.tokens*tp};
+    const edits=share.routeEdits(state,target);
+    const expected=tablesFor(target,basePreset,seed);
+    const restored=share.applyEdits(target,expected,0,edits);
+    assert.deepEqual(restored.draft[0],draft[0]);
+    assert.equal(restored.draft.length,target.tokens);
+    if (tp===4) assert.deepEqual(restored.draft[15],draft[15]);
+    assert.deepEqual(restored.draft.at(-1),expected[0].at(-1));
+  }
+  const choice={...c,type:'expert-choice'}, picks=tablesFor(choice,'hot',seed);
+  const edited=model.editorRows(choice,picks[0]);
+  edited[0][0]={t:15,w:0.5};
+  const old={...state,c:choice,basePreset:'hot',tables:picks,draft:edited};
+  assert.equal(share.routeEdits(old,{...choice,tp:1,tokens:8}),null);
+});
+
 test('Undoing every custom row restores the base preset without a routing fragment',()=>{
   for(const basePreset of ['random','balanced']){
     const tables=tablesFor(home,basePreset,42);

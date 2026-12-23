@@ -4,6 +4,21 @@ const MoeModel = (() => {
   const defaultSeed = 42;
   const defaultHeads = 2;
   const defaultSlots = {topk:2,capacity:2};
+  const tpOptions = [1,2,4];
+  function tensorParallelSize({tp=1}) {
+    if (!tpOptions.includes(tp)) throw new RangeError('Choose 1, 2 or 4 TP ranks.');
+    return tp;
+  }
+  // Global ranks are contiguous within a TP group. Routing fixes the
+  // shard index and crosses EP (or Head Parallel) ranks.
+  function tpPeers(c,parallelRank) {
+    const tp=tensorParallelSize(c);
+    return Array.from({length:tp},(_,shard)=>parallelRank*tp+shard);
+  }
+  function routePeers(c,shard) {
+    const tp=tensorParallelSize(c);
+    return Array.from({length:c.ranks},(_,r)=>r*tp+shard);
+  }
   const localStageNames = {
     gather:'Gather by expert',
     gatherSum:'Gather by token + Sum'
@@ -18,9 +33,15 @@ const MoeModel = (() => {
   const headRank = (c,head) => Math.floor(head/headsPerRank(c));
   const headSuffix = head => '⁰¹²³⁴⁵⁶⁷'[head];
   const summedToken = label => `Σ ${label}`;
-  function routingMode({type,ranks,backend}) {
+  // A joint dispatcher addresses every shard of the selected experts directly.
+  // All-to-All and HP instead keep the TP coordinate fixed during routing.
+  function jointDispatch({type,tp=1,backend}) {
+    return tp>1 && type!=='multi-latent' && (backend==='allgather' || backend==='deepep');
+  }
+  function routingMode(c) {
+    const {type,ranks,backend}=c;
     if (type==='multi-latent') return 'hp';
-    if (ranks===1) return 'local';
+    if (ranks===1 && !jointDispatch(c)) return 'local';
     return backend==='deepep' || backend==='allgather'?backend:'a2a';
   }
 
@@ -163,7 +184,14 @@ const MoeModel = (() => {
         ...x,head,t,j,id:`${head}-${t}-${x.e}`,src:Math.floor(t*c.ranks/c.tokens),dst:headRank(c,head)
       }))));
     }
-    return routes.flatMap((row,t)=>row.map((x,j)=>({...x,t,j,id:`${t}-${x.e}`,src:Math.floor(t/(c.tokens/c.ranks)),dst:Math.floor(x.e/(c.experts/c.ranks))})));
+    const shards=jointDispatch(c)?c.tp:1;
+    const perRank=c.tokens/(c.ranks*shards), local=c.experts/c.ranks;
+    return routes.flatMap((row,t)=>row.flatMap((x,j)=>{
+      const src=Math.floor(t/perRank), owner=Math.floor(x.e/local);
+      return Array.from({length:shards},(_,s)=>({
+        ...x,t,j,src,dst:owner*shards+s,id:`${t}-${x.e}`+(shards>1?'-tp'+s:'')
+      }));
+    }));
   }
   // Each payload is sent once. Its branches share the wire path in DeepEP mode.
   function payloads(c, assignments) {
@@ -174,8 +202,9 @@ const MoeModel = (() => {
     // AllGather sends the same activation rows regardless of routing decisions.
     // Even a rank with no contributing expert receives the token.
     if (mode==='allgather') {
-      for (let t=0;t<c.tokens;t++) for(let dst=0;dst<c.ranks;dst++){
-        const src=Math.floor(t/(c.tokens/c.ranks));
+      const size=c.ranks*(jointDispatch(c)?c.tp:1);
+      for (let t=0;t<c.tokens;t++) for(let dst=0;dst<size;dst++){
+        const src=Math.floor(t/(c.tokens/size));
         const key=`${t}@${dst}`;
         groups.set(key,{key,t,src,dst,branches:[]});
       }
@@ -192,8 +221,9 @@ const MoeModel = (() => {
 
   return {
     defaultSeed, defaultExperts, defaultSlots, localStageNames, expertOptions, topKOptions, rankOptions,
+    tpOptions, tensorParallelSize, tpPeers, routePeers,
     routerShape, expertChoices, editorRows, sameRow,
-    headCount, headsPerRank, headRank, headSuffix, summedToken, routingMode, routesFor, validateRoutes, assignments, payloads
+    headCount, headsPerRank, headRank, headSuffix, summedToken, jointDispatch, routingMode, routesFor, validateRoutes, assignments, payloads
   };
 })();
 
